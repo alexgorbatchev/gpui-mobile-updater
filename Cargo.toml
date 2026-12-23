@@ -1,0 +1,17 @@
+[package]
+name = "gpui-updater"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/alexgorbatchev/gpui-updater"
+description = "In-app updates for Android apps published on GitHub Releases"
+# Distributed from GitHub.
+publish = false
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+log = "0.4"
+
+[lints.rust]
+missing_docs = "deny"

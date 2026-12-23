@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Drive real updates of a small test app on an emulator or a test phone. Covers
+# the Java that depends on Android: verification, permission, confirmation and
+# installation. Set PORT if 8099 is taken.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/sdk.sh
+serial=${1:?Give the serial number of an emulator or test phone}
+port=${PORT:-8099}
+package=io.github.alexgorbatchev.updater.probe
+device=(adb -s "$serial")
+"${device[@]}" get-state >/dev/null
+if "${device[@]}" shell pm path "$package" | grep -q package:; then
+    echo "$package is already installed on $serial" >&2
+    exit 1
+fi
+mkdir -p .tmp
+work=$(mktemp -d "$PWD/.tmp/device.XXXXXX")
+server=''
+finish() {
+    status=$?
+    trap - EXIT
+    if ((status)); then "${device[@]}" logcat -d -s probe updater PackageInstaller | tail -30 >&2; fi
+    [[ -z $server ]] || kill "$server" 2>/dev/null || true
+    "${device[@]}" reverse --remove "tcp:$port" 2>/dev/null || true
+    "${device[@]}" uninstall "$package" >/dev/null 2>&1 || true
+    rm -rf "$work"
+    exit "$status"
+}
+trap finish EXIT
+
+mkdir "$work"/{classes,www}
+javac --release 11 -Xlint:-options -classpath "$platform" -d "$work/classes" "$sources"/*.java tests/device/Probe.java 2>"$work/javac" ||
+    { cat "$work/javac" >&2; exit 1; }
+find "$work/classes" -name '*.class' -print0 |
+    xargs -0 "$tools/d8" --release --min-api 26 --lib "$platform" --output "$work"
+for key in ours theirs; do
+    keytool -genkeypair -keystore "$work/$key" -storepass android -alias key -dname "CN=$key" \
+        -keyalg EC -validity 2 2>/dev/null
+done
+sed "s/localhost:8099/localhost:$port/" tests/device/AndroidManifest.xml >"$work/quiet.xml"
+sed '/UPDATE_PACKAGES_WITHOUT_USER_ACTION/d' "$work/quiet.xml" >"$work/asking.xml"
+build() { # name, version, manifest, key
+    "$tools/aapt2" link -I "$platform" --manifest "$work/$3.xml" --version-code "$2" --version-name "$2.0" -o "$work/$1.raw"
+    (cd "$work" && zip -q "$1.raw" classes.dex)
+    "$tools/zipalign" -f 4 "$work/$1.raw" "$work/www/$1.apk"
+    "$tools/apksigner" sign --v4-signing-enabled false --ks "$work/$4" --ks-pass pass:android "$work/www/$1.apk"
+}
+build old 1 asking ours &
+build next 2 quiet ours &
+build last 3 quiet ours &
+build foreign 2 quiet theirs &
+wait
+echo '- Better' >"$work/notes"
+publish() { # apk name, optional jq edit
+    scripts/manifest.sh --notes "$work/notes" --base-url "http://localhost:$port" --output "$work/new.json" "$work/www/$1.apk"
+    jq "${2:-.}" "$work/new.json" >"$work/www/update.json"
+}
+
+python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/www" >/dev/null 2>&1 &
+server=$!
+"${device[@]}" reverse "tcp:$port" "tcp:$port" >/dev/null
+
+step() { echo "== $1"; "${device[@]}" logcat -c; }
+see() { # pattern
+    for _ in {1..100}; do
+        if "${device[@]}" logcat -d -v raw -s probe | grep -Eq "$1"; then return; fi
+        sleep 0.1
+    done
+    echo "Never saw $1" >&2
+    return 1
+}
+order() { "${device[@]}" shell am start -n "$package/.Probe" --es do "$1" >/dev/null; }
+open() {
+    "${device[@]}" shell am force-stop "$package"
+    "${device[@]}" logcat -c
+    "${device[@]}" shell am start -W -n "$package/.Probe" >/dev/null
+}
+press() { # text of the control on an Android screen
+    local at
+    for _ in {1..10}; do
+        "${device[@]}" shell uiautomator dump /data/local/tmp/window.xml >/dev/null 2>&1 || true
+        at=$("${device[@]}" shell cat /data/local/tmp/window.xml | tr '>' '\n' |
+            sed -nE "s/.* text=\"($1)\".* bounds=\"\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]\".*/\2 \3 \4 \5/p" | head -1)
+        if [[ -n $at ]]; then
+            read -r a b c d <<<"$at"
+            "${device[@]}" shell input tap $(((a + c) / 2)) $(((b + d) / 2))
+            return
+        fi
+    done
+    echo "No control named $1" >&2
+    return 1
+}
+installed() {
+    for _ in {1..100}; do
+        if "${device[@]}" shell dumpsys package "$package" | grep -q "versionCode=$1 "; then return; fi
+        sleep 0.1
+    done
+    echo "Version $1 was not installed" >&2
+    return 1
+}
+
+"${device[@]}" install "$work/www/old.apk" >/dev/null
+
+step "Up to date and offline stay quiet"
+publish old
+open
+see 'RUNNING 1 since 1'
+rm "$work/www/update.json"
+open
+see 'RUNNING 1'
+sleep 1
+if "${device[@]}" logcat -d -v raw -s probe | grep -q AVAILABLE; then exit 1; fi
+
+step "Permission refused, then granted on the settings screen"
+publish foreign
+open
+see AVAILABLE
+order install
+see PERMISSION
+order install
+sleep 1
+"${device[@]}" shell input keyevent BACK
+order install
+press 'Allow from this source'
+"${device[@]}" logcat -c
+"${device[@]}" shell input keyevent BACK
+
+# Android may restart an app when its permission changes, so the update
+# continues either by itself or from the button.
+if ! see 'FAILED REJECTED' 2>/dev/null; then
+    order install
+fi
+see 'FAILED REJECTED'
+echo "Another signer is rejected"
+
+step "A package that does not match its checksum"
+publish next '.apks.universal.sha256 = ("0" * 64)'
+open
+see AVAILABLE
+order install
+see 'FAILED DAMAGED'
+
+step "Declining the confirmation, then accepting it"
+publish next
+open
+see AVAILABLE
+order install
+see CONFIRMING
+press 'Cancel|CANCEL'
+see 'AVAILABLE NONE'
+"${device[@]}" logcat -c
+order install
+see CONFIRMING
+press 'Update|UPDATE'
+installed 2
+
+step "An update without a confirmation, keeping saved data"
+publish last
+open
+see 'RUNNING 2 since 1'
+see AVAILABLE
+order install
+if (($("${device[@]}" shell getprop ro.build.version.sdk) < 31)); then press 'Update|UPDATE|Install|INSTALL'; fi
+installed 3
+open
+see 'RUNNING 3 since 1'
+echo "All device checks passed"

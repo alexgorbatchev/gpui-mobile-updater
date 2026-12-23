@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Run only the test suites whose inputs differ from a base revision.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+base=${1:-$(git merge-base HEAD origin/main)}
+rust=false java=false device=false
+while IFS= read -r path; do
+    case $path in
+        '' | *.md | LICENSE | .gitignore | .cleanup | .github/* | scripts/format-java.sh | scripts/test-affected.sh) ;;
+        # A Rust test reads State.java to compare both lists of states.
+        android/*/State.java) rust=true java=true device=true ;;
+        android/*) java=true device=true ;;
+        tests/java/* | scripts/test-java.sh) java=true ;;
+        tests/device/* | scripts/test-device.sh | scripts/manifest.sh) device=true ;;
+        scripts/sdk.sh) java=true device=true ;;
+        src/android.rs) echo "$path is covered by lint and by the apps that use it" ;;
+        src/* | Cargo.*) rust=true ;;
+        *)
+            echo "$path has unknown impact"
+            rust=true java=true device=true
+            ;;
+    esac
+done < <({ git diff --name-only --no-renames "$base" --; git ls-files --others --exclude-standard; } | sort -u)
+echo "Selected: rust=$rust java=$java"
+if $rust; then just test-rust; fi
+if $java; then just test-java; fi
+if $device; then echo "Also run: just test-device SERIAL"; fi

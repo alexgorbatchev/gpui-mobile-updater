@@ -62,6 +62,9 @@ final class Engine {
     private State state = State.NOTHING;
     private boolean checking;
 
+    /** Whether someone is waiting for the result of the current check. */
+    private boolean asked;
+
     /** The shortest time between scheduled checks, or 0 without a schedule. */
     private long interval;
 
@@ -88,7 +91,7 @@ final class Engine {
     }
 
     private boolean settled() {
-        return state.kind == Kind.IDLE || state.kind == Kind.AVAILABLE;
+        return state.release == null || state.kind == Kind.AVAILABLE;
     }
 
     /** Offer again what an earlier check found, without using the network. */
@@ -96,7 +99,7 @@ final class Engine {
         String text = device.manifest();
         if (text == null) return;
         try {
-            offer(parse(text));
+            offer(parse(text), false);
         } catch (IOException | JSONException error) {
             device.log("Cannot read the last manifest", error);
         }
@@ -119,12 +122,22 @@ final class Engine {
         if (interval == 0) return;
         long age = device.now() - device.checkedAt();
         // A negative age means that the clock was wrong before.
-        if (age < 0 || age >= interval) check();
+        if ((age < 0 || age >= interval) && settled()) look();
     }
 
-    /** Check now, whatever the schedule. */
+    /**
+     * Check now, whatever the schedule, and report the result even if there is nothing to offer.
+     */
     synchronized void check() {
-        if (checking || !settled()) return;
+        if (asked || !settled()) return;
+        asked = true;
+        // An update already on offer stays on offer meanwhile.
+        if (state.release == null) set(Kind.CHECKING);
+        look();
+    }
+
+    private void look() {
+        if (checking) return;
         checking = true;
         start(this::fetch);
     }
@@ -136,40 +149,44 @@ final class Engine {
             Release found = parse(text);
             synchronized (this) {
                 device.remember(device.now(), text);
-                if (settled()) offer(found);
+                boolean report = finishCheck();
+                if (settled()) offer(found, report);
             }
         } catch (IOException | JSONException error) {
             // Being offline is normal and does not use up a scheduled check. A bad answer does.
             if (text != null || error instanceof Http.BadAnswer) {
                 device.remember(device.now(), device.manifest());
             }
-            device.log("Update check failed", error);
-        } finally {
             synchronized (this) {
-                checking = false;
+                if (finishCheck() && state.release == null) set(Kind.UNREACHABLE);
             }
+            device.log("Update check failed", error);
         }
+    }
+
+    /** Returns whether someone was waiting for the result. */
+    private boolean finishCheck() {
+        boolean report = asked;
+        checking = asked = false;
+        return report;
     }
 
     private Release parse(String text) throws IOException, JSONException {
         return Release.parse(text, device.versionCode(), device.sdk(), device.abis());
     }
 
-    private void offer(Release found) {
+    private void offer(Release found, boolean report) {
         sweep(found);
         if (found != null) set(Kind.AVAILABLE, found, 0, Reason.NONE);
+        else if (report) set(Kind.CURRENT, null, 0, Reason.NONE);
         else if (state.kind != Kind.IDLE) set(Kind.IDLE, null, 0, Reason.NONE);
     }
 
     /** Accept the update, or repeat a step that is waiting for the user. */
     synchronized void install() {
-        switch (state.kind) {
-            case IDLE:
-            case DOWNLOADING:
-            case INSTALLING:
-                return;
-            default:
-        }
+        if (state.release == null
+                || state.kind == Kind.DOWNLOADING
+                || state.kind == Kind.INSTALLING) return;
         if (device.canInstall()) begin();
         else if (state.kind == Kind.PERMISSION) device.requestPermission();
         else set(Kind.PERMISSION);

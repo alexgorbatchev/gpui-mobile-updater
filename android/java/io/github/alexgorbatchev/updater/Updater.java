@@ -65,7 +65,10 @@ public final class Updater {
         engine.restore();
     }
 
-    /** Check once, now. Does nothing during a check or an update. */
+    /**
+     * Check once, now, and report CHECKING followed by AVAILABLE, CURRENT or UNREACHABLE. An update
+     * already on offer stays AVAILABLE unless it was withdrawn. Does nothing during an update.
+     */
     public void check() {
         engine.check();
     }

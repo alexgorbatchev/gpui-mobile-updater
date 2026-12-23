@@ -135,7 +135,9 @@ impl Updater {
         Ok(Self { vm, java })
     }
 
-    /// Check once, now. Does nothing during a check or an update.
+    /// Check once, now. Reports `Checking`, then `Available`, `Current` or
+    /// `Unreachable`. An update already on offer stays `Available` unless it
+    /// was withdrawn. Does nothing during an update.
     pub fn check(&self) {
         self.call(jni_str!("check"));
     }

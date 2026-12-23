@@ -222,6 +222,7 @@ final class EngineTest {
 
     private void offer() throws Exception {
         engine.check();
+        expect(Kind.CHECKING);
         State state = expect(Kind.AVAILABLE);
         assertEquals("1.12", state.release.versionName);
         assertEquals("Faster foxes", state.release.notes);
@@ -272,25 +273,52 @@ final class EngineTest {
     }
 
     @Test
-    void staysQuietWhenOfflineOrUpToDate() throws Exception {
+    void aRequestedCheckAlwaysAnswers() throws Exception {
+        files.remove("/update.json");
+        for (String answer : new String[] {null, "<html>", " ".repeat(300 << 10)}) {
+            if (answer != null) files.put("/update.json", answer.getBytes());
+            engine.check();
+            assertNull(expect(Kind.CHECKING).release);
+            assertNull(expect(Kind.UNREACHABLE).release);
+            assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
+        }
+        publish(manifest(11));
+        engine.check();
+        expect(Kind.CHECKING);
+        assertNull(expect(Kind.CURRENT).release);
+        engine.install();
+        engine.cancel();
+        assertEquals(Kind.CURRENT, engine.state().kind);
+        assertTrue(states.isEmpty());
+    }
+
+    @Test
+    void anOfferOutlastsAFailedCheckButNotAWithdrawnRelease() throws Exception {
+        offer();
         files.remove("/update.json");
         engine.check();
         assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
-        files.put("/update.json", "<html>".getBytes());
-        while (!calls.contains("log")) {
-            engine.check();
-            Thread.sleep(5);
-        }
-        files.put("/update.json", new byte[300 << 10]);
-        calls.clear();
-        while (!calls.contains("log")) {
-            engine.check();
-            Thread.sleep(5);
+        synchronized (engine) {
+            assertEquals(Kind.AVAILABLE, engine.state().kind);
         }
         publish(manifest(11));
-        engine.install();
-        engine.cancel();
-        assertEquals(Kind.IDLE, engine.state().kind);
+        engine.check();
+        expect(Kind.CURRENT);
+        assertTrue(states.isEmpty());
+    }
+
+    @Test
+    void askingDuringAScheduledCheckReportsItsResult() throws Exception {
+        phone.now = 10 * WEEK;
+        publish(manifest(11));
+        synchronized (engine) {
+            engine.checkEvery(WEEK);
+            engine.check();
+            engine.check();
+        }
+        expect(Kind.CHECKING);
+        expect(Kind.CURRENT);
+        assertEquals(1, requests.get());
         assertTrue(states.isEmpty());
     }
 

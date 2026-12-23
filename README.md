@@ -12,14 +12,14 @@
 # How It Works
 
 1. You publish a release with your signed APKs and an `update.json` manifest that describes them.
-2. The app asks for a check, or sets how often to check. If it is up to date or offline, nothing happens.
-3. When there is a newer version, the state becomes `Available`, with the version and release notes to show.
+2. The app asks for a check, or sets how often to check.
+3. When there is a newer version, the state becomes `Available`, with the version and release notes to show. If the app asked for the check itself, it also learns that it is up to date or that the check failed.
 4. When the user accepts, the updater downloads the APK, verifies it and hands it to Android.
 5. Android replaces the app and closes it. Saved data stays.
 
 # How it Really Works
 
-- It requests the manifest address over HTTPS with no identifying data beyond what any HTTP request carries. It does so only when the app calls `check` or `check_every`. A failed check is only logged.
+- It requests the manifest address over HTTPS with no identifying data beyond what any HTTP request carries. It does so only when the app calls `check` or `check_every`. A scheduled check that fails or finds nothing is only logged. `check` always reports its result.
 - A schedule is a limit, not a timer. `check_every` compares the last check, which is remembered between runs, with the interval. It does so when called and each time the app returns to the foreground. With a weekly schedule, an app opened three weeks after its last check checks once, and then not again for a week. An app that stays closed does not check at all.
 - A check counts once the server answers, even with an error. While the device is offline, a due check is repeated the next time the app returns to the foreground.
 - The last manifest is remembered too, so a release that was found stays on offer after a restart without another request.
@@ -115,7 +115,7 @@ scripts/manifest.sh --notes notes.md \
 | Export | Description |
 | :--- | :--- |
 | `Updater::start(vm, activity, listener)` | Starts without checking. Fails if the process already has an updater or the APK lacks the Java classes. |
-| `Updater::check()` | Checks once, now. Does nothing during a check or an update. |
+| `Updater::check()` | Checks once, now, and reports the result. Does nothing during an update. |
 | `Updater::check_every(interval)` | Checks when the last check is at least this old. `Duration::ZERO` turns the schedule off. |
 | `Updater::install()` | Takes the next step: explains the permission, opens settings, downloads and installs, or tries again. |
 | `Updater::cancel()` | Goes back to `Available`. Has no effect while Android is installing. |
@@ -132,6 +132,9 @@ scripts/manifest.sh --notes notes.md \
 | `Installing` | A reminder to open the app again |
 | `Confirming` | A pointer to Android's prompt, with `install` to ask again |
 | `Failed` | The reason, with `install` to try again |
+| `Checking` | That a check is running. Follows `check`, never a schedule. |
+| `Current` | That the app is up to date |
+| `Unreachable` | That the check failed, with `check` to try again |
 
 # Release manifest
 

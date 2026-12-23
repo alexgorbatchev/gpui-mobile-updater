@@ -138,11 +138,13 @@ open
 see 'RUNNING 1 since 1'
 expect 0
 
-step "Up to date and offline stay quiet"
+step "Up to date and unreachable are reported"
 look
+see CURRENT
 expect 1
 rm "$work/www/update.json"
 look
+see UNREACHABLE
 expect 2
 if "${device[@]}" logcat -d -v raw -s probe | grep -q AVAILABLE; then exit 1; fi
 

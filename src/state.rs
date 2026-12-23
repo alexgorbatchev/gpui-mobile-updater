@@ -12,7 +12,7 @@ pub struct Update {
 /// What the app should show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
-    /// Nothing: up to date, offline or not checked yet.
+    /// Nothing: no release is known, and nobody asked for a check.
     #[default]
     Idle,
     /// Offer the update.
@@ -33,6 +33,12 @@ pub enum State {
     Confirming(Update),
     /// The update stopped. `install` tries again.
     Failed(Update, Reason),
+    /// Looking for a release because the app called `check`.
+    Checking,
+    /// That check found nothing newer.
+    Current,
+    /// That check got no usable answer.
+    Unreachable,
 }
 
 /// Why an update stopped.
@@ -58,7 +64,7 @@ impl State {
     /// The release this state concerns.
     pub fn update(&self) -> Option<&Update> {
         match self {
-            Self::Idle => None,
+            Self::Idle | Self::Checking | Self::Current | Self::Unreachable => None,
             Self::Available(update)
             | Self::Permission(update)
             | Self::Downloading { update, .. }
@@ -92,6 +98,9 @@ impl State {
                     _ => Reason::System,
                 },
             ),
+            7 => Self::Checking,
+            8 => Self::Current,
+            9 => Self::Unreachable,
             _ => Self::Idle,
         }
     }
@@ -127,11 +136,11 @@ mod tests {
             size: 9,
         };
         let kinds = constants("Kind");
-        assert_eq!(kinds.len(), 7);
+        assert_eq!(kinds.len(), 10);
         for (i, kind) in kinds.iter().enumerate() {
             let state = State::decode(i as i32, 1, 5, update.clone());
             assert_eq!(&name(&state), kind);
-            assert_eq!(state.update(), (i > 0).then_some(&update));
+            assert_eq!(state.update(), (1..=6).contains(&i).then_some(&update));
         }
         let reasons = constants("Reason");
         assert_eq!(reasons.len(), 8);

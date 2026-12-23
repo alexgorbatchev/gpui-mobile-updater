@@ -19,3 +19,4 @@ In-app updates for Android apps published as APKs on GitHub Releases. The Java h
 - Installed apps read published manifests indefinitely. Add optional fields freely, but never change the meaning of an existing one within `schema` 1.
 - Never take the engine's lock while holding the device's lock. The engine calls the device with its own lock held.
 - Never uninstall an app to get past a signer mismatch. That deletes its saved data.
+- Google's developer verification does not cover direct installs yet. Once it does, updates to an unregistered app will fail unless they are installed over ADB or the user has turned on Android's one-time "advanced flow" on the device. Do not treat that failure as an updater defect.

@@ -25,6 +25,7 @@
 - The APK is stored in the app's cache folder and is removed once a check finds it is no longer needed. A verified download is kept if the user declines, so trying again does not download it twice. An interrupted download starts over.
 - Downloads run only while the process is alive. Nothing is scheduled in the background.
 - Android itself also refuses an APK with a different signer or a lower version. The updater checks first so that it can report a clear reason.
+- Google's developer verification does not cover direct installs yet. Once it does, updates to an unregistered app will fail unless they are installed over ADB or the user has turned on Android's one-time "advanced flow" on the device. See the [developer verification FAQ](https://developer.android.com/developer-verification/guides/faq).
 - A manifest entry this version cannot read, such as an encrypted package or a later schema, counts as no update.
 
 # Prerequisites

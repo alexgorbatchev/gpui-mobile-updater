@@ -1,4 +1,4 @@
-# gpui-updater
+# gpui-mobile-updater
 
 In-app updates for Android apps published as APKs on GitHub Releases. The Java half does the work. The Rust crate starts it and reports its state. Apps draw their own interface.
 

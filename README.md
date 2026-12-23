@@ -1,4 +1,4 @@
-`gpui-updater` lets an Android app update itself from GitHub Releases. It is for apps distributed as APKs rather than through a store, written in Rust with [GPUI](https://www.gpui.rs) or in plain Java.
+`gpui-mobile-updater` lets an Android app update itself from GitHub Releases. It is for apps distributed as APKs rather than through a store, written in Rust with [GPUI](https://www.gpui.rs) or in plain Java.
 
 # What It Does
 
@@ -39,7 +39,7 @@ Rust apps add the crate for Android:
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-gpui-updater = { git = "https://github.com/alexgorbatchev/gpui-updater", rev = "<commit>" }
+gpui-mobile-updater = { git = "https://github.com/alexgorbatchev/gpui-mobile-updater", rev = "<commit>" }
 ```
 
 Put it under `[dependencies]` instead to use `State` in an interface that also builds on a desktop.
@@ -47,7 +47,7 @@ Put it under `[dependencies]` instead to use `State` in an interface that also b
 Compile the Java files with your app's own. `cargo metadata` gives their location:
 
 ```sh
-updater=$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "gpui-updater") | .manifest_path')")
+updater=$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "gpui-mobile-updater") | .manifest_path')")
 javac -classpath "$ANDROID_JAR" -d classes "$updater"/android/java/io/github/alexgorbatchev/updater/*.java MyActivity.java
 ```
 
@@ -68,7 +68,7 @@ Declare the permissions and the manifest address in `AndroidManifest.xml`:
 Start one updater per process and keep it. The listener runs on another thread, so pass the state on to your interface.
 
 ```rust
-use gpui_updater::{State, Updater};
+use gpui_mobile_updater::{State, Updater};
 
 // SAFETY: android-activity keeps both pointers valid while the app runs.
 let updater = unsafe {

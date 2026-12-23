@@ -55,7 +55,7 @@ for apk in "${apks[@]}"; do
     package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$badging")
     code=$(sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" <<<"$badging")
     name=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<<"$badging")
-    minimum=$(sed -n "s/^\(minSdkVersion\|sdkVersion\):'\([^']*\)'.*/\2/p" <<<"$badging")
+    minimum=$(sed -nE "s/^(minSdkVersion|sdkVersion):'([^']*)'.*/\2/p" <<<"$badging")
     [[ -n $signer && -n $package && -n $code && -n $name ]] || fail "Cannot identify $apk"
     current="$package $code $name ${minimum:=1} $signer"
     [[ -z $identity || $identity == "$current" ]] ||

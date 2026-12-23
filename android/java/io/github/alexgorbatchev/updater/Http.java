@@ -21,6 +21,15 @@ final class Http {
         boolean at(long done);
     }
 
+    /** The server was reached, but its answer is of no use. */
+    static final class BadAnswer extends IOException {
+        private static final long serialVersionUID = 1;
+
+        BadAnswer(String message) {
+            super(message);
+        }
+    }
+
     private Http() {}
 
     /** Plain HTTP is only good for a test server on the device itself. */
@@ -42,7 +51,7 @@ final class Http {
         int status = connection.getResponseCode();
         if (status != HttpURLConnection.HTTP_OK) {
             connection.disconnect();
-            throw new IOException("HTTP " + status);
+            throw new BadAnswer("HTTP " + status);
         }
         return connection;
     }
@@ -54,7 +63,7 @@ final class Http {
             byte[] buffer = new byte[8192];
             for (int n; (n = in.read(buffer)) >= 0; ) {
                 out.write(buffer, 0, n);
-                if (out.size() > MAX_MANIFEST) throw new IOException("Manifest is too large");
+                if (out.size() > MAX_MANIFEST) throw new BadAnswer("Manifest is too large");
             }
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
         } finally {

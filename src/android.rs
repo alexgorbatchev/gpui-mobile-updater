@@ -6,7 +6,7 @@ use jni::{
     refs::Global,
     sys::{jint, jlong},
 };
-use std::{ffi::c_void, sync::OnceLock};
+use std::{ffi::c_void, sync::OnceLock, time::Duration};
 
 /// Starting or driving the Java half failed.
 #[derive(Debug)]
@@ -64,15 +64,16 @@ fn changed<'local>(
     Ok(())
 }
 
-/// A running updater. It checks when it starts and again when the app returns
-/// to the foreground, at most once an hour.
+/// A running updater. It uses the network only after [`Updater::check`],
+/// [`Updater::check_every`] or [`Updater::install`].
 pub struct Updater {
     vm: JavaVM,
     java: Global<JObject<'static>>,
 }
 
 impl Updater {
-    /// Start checking for updates.
+    /// Start without checking for updates. A release that an earlier check
+    /// found is offered again.
     ///
     /// `listener` receives each change in order, on whichever thread caused it.
     /// It must return quickly and must not call back into the updater.
@@ -134,6 +135,20 @@ impl Updater {
         Ok(Self { vm, java })
     }
 
+    /// Check once, now. Does nothing during a check or an update.
+    pub fn check(&self) {
+        self.call(jni_str!("check"));
+    }
+
+    /// Check no more often than this. The last check is remembered between
+    /// runs of the app. If it is old enough, the next one happens now or when
+    /// the app returns to the foreground. Nothing runs in the background.
+    /// [`Duration::ZERO`] turns the schedule off.
+    pub fn check_every(&self, interval: Duration) {
+        let interval = jlong::try_from(interval.as_millis()).unwrap_or(jlong::MAX);
+        self.call_with(jni_str!("checkEvery"), jni_sig!("(J)V"), &[interval.into()]);
+    }
+
     /// Take the next step towards installing the offered release: ask for
     /// permission, open the settings screen, download and install, or try again
     /// after a failure.
@@ -147,8 +162,17 @@ impl Updater {
     }
 
     fn call(&self, method: &jni::strings::JNIStr) {
+        self.call_with(method, jni_sig!("()V"), &[]);
+    }
+
+    fn call_with(
+        &self,
+        method: &jni::strings::JNIStr,
+        signature: jni::signature::MethodSignature,
+        arguments: &[jni::JValue],
+    ) {
         let result: jni::errors::Result<()> = self.vm.attach_current_thread(|env| {
-            env.call_method(&self.java, method, jni_sig!("()V"), &[])?;
+            env.call_method(&self.java, method, signature, arguments)?;
             Ok(())
         });
         if let Err(error) = result {

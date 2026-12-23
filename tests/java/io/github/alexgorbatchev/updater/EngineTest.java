@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 final class EngineTest {
     private static final byte[] APK = new byte[1 << 20];
+    private static final long WEEK = TimeUnit.DAYS.toMillis(7);
 
     static {
         for (int i = 0; i < APK.length; i++) APK[i] = (byte) (i * 31);
@@ -60,6 +61,8 @@ final class EngineTest {
         volatile long now;
         volatile Reason verdict;
         volatile File storage;
+        volatile long checkedAt;
+        volatile String manifest;
 
         @Override
         public long versionCode() {
@@ -84,6 +87,22 @@ final class EngineTest {
         @Override
         public long now() {
             return now;
+        }
+
+        @Override
+        public long checkedAt() {
+            return checkedAt;
+        }
+
+        @Override
+        public String manifest() {
+            return manifest;
+        }
+
+        @Override
+        public void remember(long at, String text) {
+            checkedAt = at;
+            manifest = text;
         }
 
         @Override
@@ -259,7 +278,7 @@ final class EngineTest {
         assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
         files.put("/update.json", "<html>".getBytes());
         while (!calls.contains("log")) {
-            engine.resumed();
+            engine.check();
             Thread.sleep(5);
         }
         files.put("/update.json", new byte[300 << 10]);
@@ -275,20 +294,112 @@ final class EngineTest {
         assertTrue(states.isEmpty());
     }
 
+    /** Runs the app again after its process ended. */
+    private void restart() throws Exception {
+        states.clear();
+        engine = new Engine(phone, url("/update.json"), states::add);
+        engine.restore();
+    }
+
+    /** Asserts that nothing reaches the server. */
+    private void quiet(Runnable action) throws Exception {
+        int before = requests.get();
+        action.run();
+        Thread.sleep(100);
+        assertEquals(before, requests.get());
+    }
+
+    private void await(int count) throws Exception {
+        for (int i = 0; requests.get() < count && i < 1000; i++) Thread.sleep(5);
+        assertEquals(count, requests.get());
+    }
+
     @Test
-    void checksAgainAfterAnHourAndWithdrawsAReplacedOffer() throws Exception {
+    void checksNothingUnlessAsked() throws Exception {
+        phone.now = 10 * WEEK;
+        quiet(
+                () -> {
+                    engine.restore();
+                    engine.resumed();
+                    engine.checkEvery(0);
+                    engine.resumed();
+                });
+        assertThrows(IllegalArgumentException.class, () -> engine.checkEvery(-1));
+        assertTrue(states.isEmpty());
+    }
+
+    @Test
+    void aScheduleLimitsChecksAcrossRestarts() throws Exception {
+        phone.now = 10 * WEEK;
+        engine.checkEvery(WEEK);
+        expect(Kind.AVAILABLE);
+        phone.now += WEEK - 1;
+        quiet(engine::resumed);
+        restart();
+        quiet(() -> engine.checkEvery(WEEK));
+        assertEquals("1.12", expect(Kind.AVAILABLE).release.versionName);
+
+        phone.now += 1;
+        publish(manifest(11));
+        engine.resumed();
+        assertNull(expect(Kind.IDLE).release);
+
+        phone.now += 3 * WEEK;
+        publish(manifest(12));
+        restart();
+        engine.checkEvery(WEEK);
+        expect(Kind.AVAILABLE);
+        // The clock was ahead during the last check.
+        phone.now -= 2 * WEEK;
+        int before = requests.get();
+        engine.resumed();
+        await(before + 1);
+    }
+
+    @Test
+    void onlyAnAnswerUsesUpAScheduledCheck() throws Exception {
+        phone.now = 10 * WEEK;
+        URL reachable = url("/update.json");
+        engine = new Engine(phone, new URL("http://127.0.0.1:1/update.json"), states::add);
+        engine.checkEvery(WEEK);
+        assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals(0, phone.checkedAt);
+
+        for (String answer : new String[] {"missing", "<html>", "address"}) {
+            phone.checkedAt = 0;
+            files.remove("/update.json");
+            if (answer.equals("<html>")) files.put("/update.json", answer.getBytes());
+            if (answer.equals("address")) {
+                JSONObject manifest = manifest(12);
+                apk(manifest).put("url", "nowhere");
+                publish(manifest);
+            }
+            engine = new Engine(phone, reachable, states::add);
+            engine.checkEvery(WEEK);
+            assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
+            assertEquals(phone.now, phone.checkedAt, answer);
+        }
+        assertTrue(states.isEmpty());
+    }
+
+    @Test
+    void anUnreadableMemoryIsIgnored() throws Exception {
+        phone.manifest = "{";
+        engine.restore();
+        assertEquals("log", calls.poll());
+        assertEquals(Kind.IDLE, engine.state().kind);
+    }
+
+    @Test
+    void removesPackagesThatAreNoLongerOffered() throws Exception {
         Path old = Files.write(directory.resolve("10-old"), new byte[] {1});
         offer();
         assertFalse(Files.exists(old));
-        int before = requests.get();
-        phone.now = Engine.RECHECK_MS - 1;
-        engine.resumed();
-        Thread.sleep(100);
-        assertEquals(before, requests.get());
-        publish(manifest(11));
-        phone.now = Engine.RECHECK_MS;
-        engine.resumed();
-        assertNull(expect(Kind.IDLE).release);
+        Path installed = Files.write(directory.resolve("11-installed"), new byte[] {1});
+        phone.manifest = manifest(11).toString();
+        restart();
+        assertFalse(Files.exists(installed));
+        assertTrue(states.isEmpty());
     }
 
     @Test

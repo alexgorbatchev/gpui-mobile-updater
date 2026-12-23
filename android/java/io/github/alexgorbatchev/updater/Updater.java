@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
@@ -14,7 +15,6 @@ import android.content.pm.Signature;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -32,9 +32,9 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Keeps an app up to date from a release manifest. The app draws the interface and calls {@link
- * #install} and {@link #cancel}. Create one per process and keep it for as long as the process
- * lives.
+ * Keeps an app up to date from a release manifest. It checks only when the app calls {@link #check}
+ * or {@link #checkEvery}. The app draws the interface and calls {@link #install} and {@link
+ * #cancel}. Create one per process and keep it for as long as the process lives.
  */
 public final class Updater {
     /** The {@code <meta-data>} entry holding the manifest address. */
@@ -62,7 +62,21 @@ public final class Updater {
             app.registerReceiver(phone, filter);
         }
         ((Application) app).registerActivityLifecycleCallbacks(phone);
+        engine.restore();
+    }
+
+    /** Check once, now. Does nothing during a check or an update. */
+    public void check() {
         engine.check();
+    }
+
+    /**
+     * Check no more often than this. The last check is remembered between runs of the app. If it is
+     * old enough, the next one happens now or when the app returns to the foreground. Nothing runs
+     * in the background. 0 turns the schedule off.
+     */
+    public void checkEvery(long milliseconds) {
+        engine.checkEvery(milliseconds);
     }
 
     public State state() {
@@ -194,7 +208,27 @@ public final class Updater {
 
         @Override
         public long now() {
-            return SystemClock.elapsedRealtime();
+            return System.currentTimeMillis();
+        }
+
+        private SharedPreferences memory() {
+            return app.getSharedPreferences(
+                    "io.github.alexgorbatchev.updater", Context.MODE_PRIVATE);
+        }
+
+        @Override
+        public long checkedAt() {
+            return memory().getLong("checkedAt", 0);
+        }
+
+        @Override
+        public String manifest() {
+            return memory().getString("manifest", null);
+        }
+
+        @Override
+        public void remember(long checkedAt, String manifest) {
+            memory().edit().putLong("checkedAt", checkedAt).putString("manifest", manifest).apply();
         }
 
         @Override

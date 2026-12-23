@@ -1,6 +1,6 @@
 //! In-app updates for Android apps published on GitHub Releases.
 //!
-//! The Java half in `android/java` checks for a release, downloads it, verifies
+//! The Java half in `android/java` checks for a release when asked, downloads it, verifies
 //! it and hands it to Android. This crate starts it and reports its [`State`],
 //! which the app draws however it likes. `State` exists on every platform, so
 //! the interface can be built and tested on a desktop.

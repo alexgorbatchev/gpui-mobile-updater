@@ -2,6 +2,7 @@
 
 # What It Does
 
+- **Checks only when asked**: Does nothing by default. Your app checks on demand, on a schedule such as once a week, or both.
 - **Finds updates**: Reads a small manifest attached to the latest GitHub release. No server, account or API token is needed.
 - **Verifies before installing**: Checks the size, SHA-256, package name, version and signer, and refuses anything that is not a newer version of the same app.
 - **Handles Android's side**: Walks through the permission to install apps, the confirmation, cancellation and interrupted downloads.
@@ -11,14 +12,17 @@
 # How It Works
 
 1. You publish a release with your signed APKs and an `update.json` manifest that describes them.
-2. The app checks that manifest when it opens. If it is up to date or offline, nothing happens.
+2. The app asks for a check, or sets how often to check. If it is up to date or offline, nothing happens.
 3. When there is a newer version, the state becomes `Available`, with the version and release notes to show.
 4. When the user accepts, the updater downloads the APK, verifies it and hands it to Android.
 5. Android replaces the app and closes it. Saved data stays.
 
 # How it Really Works
 
-- It requests the manifest address over HTTPS with no identifying data beyond what any HTTP request carries. It checks at startup and again when the app returns to the foreground, at most once an hour. A failed check is only logged, and is repeated the next time the app returns to the foreground.
+- It requests the manifest address over HTTPS with no identifying data beyond what any HTTP request carries. It does so only when the app calls `check` or `check_every`. A failed check is only logged.
+- A schedule is a limit, not a timer. `check_every` compares the last check, which is remembered between runs, with the interval. It does so when called and each time the app returns to the foreground. With a weekly schedule, an app opened three weeks after its last check checks once, and then not again for a week. An app that stays closed does not check at all.
+- A check counts once the server answers, even with an error. While the device is offline, a due check is repeated the next time the app returns to the foreground.
+- The last manifest is remembered too, so a release that was found stays on offer after a restart without another request.
 - The first update needs a one-time permission. `install` first reports `Permission`, so the app can explain why. Calling it again opens the settings screen. The update continues when the user returns with permission granted.
 - Android 12 and later can skip the confirmation for an app that updates itself, if the app declares `UPDATE_PACKAGES_WITHOUT_USER_ACTION` and targets a recent enough SDK. Otherwise the state becomes `Confirming` while Android asks.
 - Android does not reopen the app after replacing it. Tell the user to open it again.
@@ -70,6 +74,7 @@ Start one updater per process and keep it. The listener runs on another thread, 
 
 ```rust
 use gpui_mobile_updater::{State, Updater};
+use std::time::Duration;
 
 // SAFETY: android-activity keeps both pointers valid while the app runs.
 let updater = unsafe {
@@ -77,6 +82,12 @@ let updater = unsafe {
         let _ = sender.try_send(state);
     })
 }?;
+
+// Optional: check when the last check is at least a week old.
+updater.check_every(Duration::from_secs(7 * 24 * 60 * 60));
+
+// Optional: check now, for example from a button in the settings.
+updater.check();
 
 // Later, when the user taps the button for the current state:
 updater.install();
@@ -86,6 +97,8 @@ In Java:
 
 ```java
 Updater updater = new Updater(activity, state -> runOnUiThread(() -> show(state)));
+updater.checkEvery(TimeUnit.DAYS.toMillis(7));
+updater.check();
 updater.install();
 ```
 
@@ -101,7 +114,9 @@ scripts/manifest.sh --notes notes.md \
 
 | Export | Description |
 | :--- | :--- |
-| `Updater::start(vm, activity, listener)` | Starts checking. Fails if the process already has an updater or the APK lacks the Java classes. |
+| `Updater::start(vm, activity, listener)` | Starts without checking. Fails if the process already has an updater or the APK lacks the Java classes. |
+| `Updater::check()` | Checks once, now. Does nothing during a check or an update. |
+| `Updater::check_every(interval)` | Checks when the last check is at least this old. `Duration::ZERO` turns the schedule off. |
 | `Updater::install()` | Takes the next step: explains the permission, opens settings, downloads and installs, or tries again. |
 | `Updater::cancel()` | Goes back to `Available`. Has no effect while Android is installing. |
 | `State` | What to show. Available on every platform. |

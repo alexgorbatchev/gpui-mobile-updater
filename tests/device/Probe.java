@@ -27,12 +27,15 @@ public final class Probe extends Activity {
         Log.i("probe", "RUNNING " + version + " since " + (first == 0 ? version : first));
         if (updater == null) {
             updater = new Updater(this, next -> Log.i("probe", next.kind + " " + next.reason));
+            long every = getIntent().getLongExtra("every", 0);
+            if (every > 0) updater.checkEvery(every);
         }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         String order = intent.getStringExtra("do");
+        if ("check".equals(order)) updater.check();
         if ("install".equals(order)) updater.install();
         if ("cancel".equals(order)) updater.cancel();
     }

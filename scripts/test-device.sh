@@ -57,7 +57,7 @@ publish() { # apk name, optional jq edit
     jq "${2:-.}" "$work/new.json" >"$work/www/update.json"
 }
 
-python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/www" >/dev/null 2>&1 &
+python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/www" >/dev/null 2>"$work/requests" &
 server=$!
 "${device[@]}" reverse "tcp:$port" "tcp:$port" >/dev/null
 
@@ -71,10 +71,24 @@ see() { # pattern
     return 1
 }
 order() { "${device[@]}" shell am start -n "$package/.Probe" --es do "$1" >/dev/null; }
-open() {
+open() { # extra arguments for the launch
     "${device[@]}" shell am force-stop "$package"
     "${device[@]}" logcat -c
-    "${device[@]}" shell am start -W -n "$package/.Probe" >/dev/null
+    "${device[@]}" shell am start -W -n "$package/.Probe" "$@" >/dev/null
+}
+look() { # open the app and have it check
+    open
+    see RUNNING
+    "${device[@]}" logcat -c
+    order check
+}
+requests() { grep -c 'GET /update.json' "$work/requests" || true; }
+expect() { # number of checks so far
+    sleep 1
+    if (($(requests) != $1)); then
+        echo "Expected $1 checks, saw $(requests)" >&2
+        return 1
+    fi
 }
 press() { # text of the control on an Android screen
     local at
@@ -102,19 +116,32 @@ installed() {
 
 "${device[@]}" install "$work/www/old.apk" >/dev/null
 
-step "Up to date and offline stay quiet"
+step "No checks unless the app asks"
 publish old
 open
 see 'RUNNING 1 since 1'
+expect 0
+
+step "Up to date and offline stay quiet"
+look
+expect 1
 rm "$work/www/update.json"
-open
-see 'RUNNING 1'
-sleep 1
+look
+expect 2
 if "${device[@]}" logcat -d -v raw -s probe | grep -q AVAILABLE; then exit 1; fi
+
+step "A weekly schedule checks once and remembers the offer"
+"${device[@]}" shell pm clear "$package" >/dev/null
+publish next
+for _ in 1 2; do
+    open --el every 604800000
+    see AVAILABLE
+    expect 3
+done
 
 step "Permission refused, then granted on the settings screen"
 publish foreign
-open
+look
 see AVAILABLE
 order install
 see PERMISSION
@@ -136,14 +163,14 @@ echo "Another signer is rejected"
 
 step "A package that does not match its checksum"
 publish next '.apks.universal.sha256 = ("0" * 64)'
-open
+look
 see AVAILABLE
 order install
 see 'FAILED DAMAGED'
 
 step "Declining the confirmation, then accepting it"
 publish next
-open
+look
 see AVAILABLE
 order install
 see CONFIRMING
@@ -159,6 +186,7 @@ step "An update without a confirmation, keeping saved data"
 publish last
 open
 see 'RUNNING 2 since 1'
+look
 see AVAILABLE
 order install
 if (($("${device[@]}" shell getprop ro.build.version.sdk) < 31)); then press 'Update|UPDATE|Install|INSTALL'; fi

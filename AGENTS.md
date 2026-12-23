@@ -16,6 +16,7 @@ In-app updates for Android apps published as APKs on GitHub Releases. The Java h
 - Keep `Engine`, `Http`, `Release`, `State` and `UpdateException` free of Android imports other than `org.json`. `scripts/test-java.sh` compiles them without Android and requires 90% line and method coverage. Put Android calls in `Updater.java`.
 - Keep the Rust crate independent of GPUI and `gpui-pre-mobile`, whose exact version pins would constrain every app.
 - Keep the constants in `State.java` in the same order as `State::decode` in `src/state.rs`.
+- Keep every check opt-in. Contact the network only after the app calls `check`, `check_every` or `install`. A schedule only limits how often checks happen. Do not add timers or background work.
 - Installed apps read published manifests indefinitely. Add optional fields freely, but never change the meaning of an existing one within `schema` 1.
 - Never take the engine's lock while holding the device's lock. The engine calls the device with its own lock held.
 - Never uninstall an app to get past a signer mismatch. That deletes its saved data.

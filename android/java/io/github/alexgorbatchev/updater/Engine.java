@@ -11,8 +11,6 @@ import java.net.URL;
 
 /** The update flow, without Android. Safe to call from any thread. */
 final class Engine {
-    static final long RECHECK_MS = 60 * 60 * 1000;
-
     interface Listener {
         /** Called in order, on whichever thread caused the change. Must not block. */
         void changed(State state);
@@ -29,8 +27,17 @@ final class Engine {
         /** Private, disposable storage used by nothing else. */
         File directory();
 
-        /** Milliseconds from a clock that only moves forward. */
+        /** Wall-clock milliseconds, comparable after a restart. */
         long now();
+
+        /** When the last check got an answer, or 0. */
+        long checkedAt();
+
+        /** The manifest from the last successful check, or null. */
+        String manifest();
+
+        /** Keep both for later runs of the app. */
+        void remember(long checkedAt, String manifest);
 
         boolean canInstall();
 
@@ -54,8 +61,9 @@ final class Engine {
     private final Listener listener;
     private State state = State.NOTHING;
     private boolean checking;
-    private boolean checked;
-    private long checkedAt;
+
+    /** The shortest time between scheduled checks, or 0 without a schedule. */
+    private long interval;
 
     /** Identifies the current download, so that an abandoned one can notice. */
     private int attempt;
@@ -83,12 +91,38 @@ final class Engine {
         return state.kind == Kind.IDLE || state.kind == Kind.AVAILABLE;
     }
 
+    /** Offer again what an earlier check found, without using the network. */
+    synchronized void restore() {
+        String text = device.manifest();
+        if (text == null) return;
+        try {
+            offer(parse(text));
+        } catch (IOException | JSONException error) {
+            device.log("Cannot read the last manifest", error);
+        }
+    }
+
     /** The app came to the foreground. */
     synchronized void resumed() {
         if (state.kind == Kind.PERMISSION && device.canInstall()) begin();
-        else if (!checked || device.now() - checkedAt >= RECHECK_MS) check();
+        else checkIfDue();
     }
 
+    /** Check now if the last check is at least this old, and again whenever that is so. */
+    synchronized void checkEvery(long milliseconds) {
+        if (milliseconds < 0) throw new IllegalArgumentException("Negative interval");
+        interval = milliseconds;
+        checkIfDue();
+    }
+
+    private void checkIfDue() {
+        if (interval == 0) return;
+        long age = device.now() - device.checkedAt();
+        // A negative age means that the clock was wrong before.
+        if (age < 0 || age >= interval) check();
+    }
+
+    /** Check now, whatever the schedule. */
     synchronized void check() {
         if (checking || !settled()) return;
         checking = true;
@@ -96,26 +130,35 @@ final class Engine {
     }
 
     private void fetch() {
+        String text = null;
         try {
-            Release found =
-                    Release.parse(
-                            Http.text(manifest), device.versionCode(), device.sdk(), device.abis());
+            text = Http.text(manifest);
+            Release found = parse(text);
             synchronized (this) {
-                checked = true;
-                checkedAt = device.now();
-                if (!settled()) return;
-                sweep(found);
-                if (found != null) set(Kind.AVAILABLE, found, 0, Reason.NONE);
-                else if (state.kind != Kind.IDLE) set(Kind.IDLE, null, 0, Reason.NONE);
+                device.remember(device.now(), text);
+                if (settled()) offer(found);
             }
         } catch (IOException | JSONException error) {
-            // Being offline is normal. Try again the next time the app opens.
+            // Being offline is normal and does not use up a scheduled check. A bad answer does.
+            if (text != null || error instanceof Http.BadAnswer) {
+                device.remember(device.now(), device.manifest());
+            }
             device.log("Update check failed", error);
         } finally {
             synchronized (this) {
                 checking = false;
             }
         }
+    }
+
+    private Release parse(String text) throws IOException, JSONException {
+        return Release.parse(text, device.versionCode(), device.sdk(), device.abis());
+    }
+
+    private void offer(Release found) {
+        sweep(found);
+        if (found != null) set(Kind.AVAILABLE, found, 0, Reason.NONE);
+        else if (state.kind != Kind.IDLE) set(Kind.IDLE, null, 0, Reason.NONE);
     }
 
     /** Accept the update, or repeat a step that is waiting for the user. */

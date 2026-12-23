@@ -54,11 +54,27 @@ wait
 echo '- Better' >"$work/notes"
 publish() { # apk name, optional jq edit
     scripts/manifest.sh --notes "$work/notes" --base-url "http://localhost:$port" --output "$work/new.json" "$work/www/$1.apk"
+    jq -e '.minSdk == 26' "$work/new.json" >/dev/null || { echo "Wrong minSdk in the manifest" >&2; return 1; }
     jq "${2:-.}" "$work/new.json" >"$work/www/update.json"
 }
 
-python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/www" >/dev/null 2>"$work/requests" &
+# `python3 -m http.server` looks up its own host name before it listens, which takes 35 seconds on some Macs.
+python3 -I - "$port" "$work/www" >/dev/null 2>"$work/requests" <<'PYTHON' &
+import functools, http.server, socketserver, sys
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[2])
+Server(("127.0.0.1", int(sys.argv[1])), handler).serve_forever()
+PYTHON
 server=$!
+for _ in {1..100}; do
+    if (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then break; fi
+    kill -0 "$server" 2>/dev/null || { cat "$work/requests" >&2; exit 1; }
+    sleep 0.1
+done
 "${device[@]}" reverse "tcp:$port" "tcp:$port" >/dev/null
 
 step() { echo "== $1"; "${device[@]}" logcat -c; }

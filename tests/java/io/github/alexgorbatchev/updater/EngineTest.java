@@ -297,10 +297,7 @@ final class EngineTest {
         offer();
         files.remove("/update.json");
         engine.check();
-        assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
-        synchronized (engine) {
-            assertEquals(Kind.AVAILABLE, engine.state().kind);
-        }
+        assertEquals("1.12", expect(Kind.AVAILABLE).release.versionName);
         publish(manifest(11));
         engine.check();
         expect(Kind.CURRENT);

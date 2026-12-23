@@ -67,7 +67,8 @@ public final class Updater {
 
     /**
      * Check once, now, and report CHECKING followed by AVAILABLE, CURRENT or UNREACHABLE. An update
-     * already on offer stays AVAILABLE unless it was withdrawn. Does nothing during an update.
+     * already on offer is reported as AVAILABLE again, even if the check fails, unless it was
+     * withdrawn. Does nothing during an update.
      */
     public void check() {
         engine.check();

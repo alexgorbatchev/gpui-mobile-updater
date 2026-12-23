@@ -158,7 +158,9 @@ final class Engine {
                 device.remember(device.now(), device.manifest());
             }
             synchronized (this) {
-                if (finishCheck() && state.release == null) set(Kind.UNREACHABLE);
+                if (finishCheck() && settled()) {
+                    set(state.release == null ? Kind.UNREACHABLE : Kind.AVAILABLE);
+                }
             }
             device.log("Update check failed", error);
         }

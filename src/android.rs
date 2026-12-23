@@ -136,8 +136,9 @@ impl Updater {
     }
 
     /// Check once, now. Reports `Checking`, then `Available`, `Current` or
-    /// `Unreachable`. An update already on offer stays `Available` unless it
-    /// was withdrawn. Does nothing during an update.
+    /// `Unreachable`. An update already on offer is reported as `Available`
+    /// again, even if the check fails, unless it was withdrawn. Does nothing
+    /// during an update.
     pub fn check(&self) {
         self.call(jni_str!("check"));
     }

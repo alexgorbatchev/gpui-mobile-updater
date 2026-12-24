@@ -268,6 +268,12 @@ echo 8 >"$work/pace"
 
 step "A download continues while Android has frozen the app"
 leave large
+for _ in {1..30}; do
+    notices=$("${device[@]}" shell dumpsys notification --noredact | grep -cE 'NotificationRecord.*pkg=com\.(google\.)?android\.providers\.downloads' || true)
+    if ((notices)); then break; fi
+    sleep 0.1
+done
+((notices)) || { echo "Android shows no download notification" >&2; exit 1; }
 if (($("${device[@]}" shell getprop ro.build.version.sdk) >= 34)); then
     "${device[@]}" shell am freeze --sticky "$package"
     sent large

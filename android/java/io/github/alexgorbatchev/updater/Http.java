@@ -3,7 +3,6 @@ package io.github.alexgorbatchev.updater;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -15,11 +14,6 @@ import java.security.NoSuchAlgorithmException;
 final class Http {
     private static final int TIMEOUT_MS = 15_000;
     private static final int MAX_MANIFEST = 256 << 10;
-
-    interface Progress {
-        /** Returns false to abandon the download. */
-        boolean at(long done);
-    }
 
     /** The server was reached, but its answer is of no use. */
     static final class BadAnswer extends IOException {
@@ -46,8 +40,6 @@ final class Http {
         connection.setConnectTimeout(TIMEOUT_MS);
         connection.setReadTimeout(TIMEOUT_MS);
         connection.setUseCaches(false);
-        // Transparent compression would hide the real length.
-        connection.setRequestProperty("Accept-Encoding", "identity");
         int status = connection.getResponseCode();
         if (status != HttpURLConnection.HTTP_OK) {
             connection.disconnect();
@@ -68,56 +60,6 @@ final class Http {
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
         } finally {
             connection.disconnect();
-        }
-    }
-
-    /** Returns false if {@code progress} abandoned the download. */
-    static boolean download(Release release, File target, Progress progress)
-            throws UpdateException {
-        MessageDigest digest = sha256();
-        long done = 0;
-        HttpURLConnection connection = null;
-        try {
-            connection = open(release.url);
-            try (InputStream in = connection.getInputStream();
-                    FileOutputStream out = create(target)) {
-                byte[] buffer = new byte[64 << 10];
-                for (int n; (n = in.read(buffer)) >= 0; ) {
-                    done += n;
-                    if (done > release.size) break;
-                    digest.update(buffer, 0, n);
-                    write(out, buffer, n);
-                    if (!progress.at(done)) return false;
-                }
-            }
-        } catch (IOException error) {
-            throw new UpdateException(State.Reason.NETWORK, "Download failed", error);
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
-        // A connection can close early without an error.
-        if (done < release.size) {
-            throw new UpdateException(State.Reason.NETWORK, "Download ended early", null);
-        }
-        if (done > release.size || !hex(digest).equals(release.sha256)) {
-            throw new UpdateException(State.Reason.DAMAGED, "Download does not match", null);
-        }
-        return true;
-    }
-
-    private static FileOutputStream create(File target) throws UpdateException {
-        try {
-            return new FileOutputStream(target);
-        } catch (IOException error) {
-            throw new UpdateException(State.Reason.STORAGE, "Cannot create the file", error);
-        }
-    }
-
-    private static void write(FileOutputStream out, byte[] buffer, int n) throws UpdateException {
-        try {
-            out.write(buffer, 0, n);
-        } catch (IOException error) {
-            throw new UpdateException(State.Reason.STORAGE, "Cannot write the file", error);
         }
     }
 

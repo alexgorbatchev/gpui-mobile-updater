@@ -16,6 +16,11 @@ final class Engine {
         void changed(State state);
     }
 
+    interface Progress {
+        /** Returns false to abandon the download. */
+        boolean at(long done);
+    }
+
     interface Device {
         long versionCode();
 
@@ -43,6 +48,21 @@ final class Engine {
 
         /** Open the settings screen that allows installs from this app. */
         void requestPermission();
+
+        /** Start downloading, or continue with a download of the same release. Must not block. */
+        void fetch(Release release) throws UpdateException;
+
+        /** Whether this release is being downloaded, or was when the app last ran. */
+        boolean fetching(Release release);
+
+        /**
+         * Wait for the download and copy it to {@code target}. It goes on without the app, so this
+         * may find it further along than it was. Returns false if it was abandoned.
+         */
+        boolean receive(Release release, File target, Progress progress) throws UpdateException;
+
+        /** Stop any download and delete what arrived. */
+        void discard();
 
         /** Throw unless this is a newer version of the running app from the same signer. */
         void verify(File apk, Release release) throws UpdateException;
@@ -94,12 +114,19 @@ final class Engine {
         return state.release == null || state.kind == Kind.AVAILABLE;
     }
 
-    /** Offer again what an earlier check found, without using the network. */
+    /**
+     * Offer again what an earlier check found, without checking. Continue an update whose download
+     * outlived the app.
+     */
     synchronized void restore() {
         String text = device.manifest();
         if (text == null) return;
         try {
-            offer(parse(text), false);
+            Release found = parse(text);
+            boolean unfinished = found != null && device.fetching(found) && device.canInstall();
+            offer(found, false);
+            if (unfinished) begin();
+            else device.discard();
         } catch (IOException | JSONException error) {
             device.log("Cannot read the last manifest", error);
         }
@@ -199,6 +226,7 @@ final class Engine {
         if (settled() || state.kind == Kind.INSTALLING) return;
         attempt++;
         device.abandon();
+        device.discard();
         set(Kind.AVAILABLE);
     }
 
@@ -215,13 +243,24 @@ final class Engine {
         File part = new File(device.directory(), "part-" + id);
         try {
             if (!Http.matches(apk, release)) {
-                if (!Http.download(release, part, done -> progress(id, done))) return;
+                synchronized (this) {
+                    if (id != attempt) return;
+                    device.fetch(release);
+                }
+                if (!device.receive(release, part, done -> progress(id, done))) {
+                    stopped(id);
+                    return;
+                }
+                if (!Http.matches(part, release)) {
+                    throw new UpdateException(Reason.DAMAGED, "Download does not match", null);
+                }
                 if (!part.renameTo(apk)) {
                     throw new UpdateException(Reason.STORAGE, "Cannot keep the download", null);
                 }
             }
             synchronized (this) {
                 if (id != attempt) return;
+                device.discard();
                 set(Kind.INSTALLING);
             }
             device.verify(apk, release);
@@ -229,11 +268,20 @@ final class Engine {
         } catch (UpdateException error) {
             device.log("Update failed", error);
             synchronized (this) {
-                if (id == attempt) set(Kind.FAILED, release, 0, error.reason);
+                if (id != attempt) return;
+                device.discard();
+                set(Kind.FAILED, release, 0, error.reason);
             }
         } finally {
             part.delete();
         }
+    }
+
+    /** The download is gone. Unless that was cancel(), the user removed it through Android. */
+    private synchronized void stopped(int id) {
+        if (id != attempt) return;
+        device.discard();
+        set(Kind.AVAILABLE);
     }
 
     private synchronized boolean progress(int id, long done) {

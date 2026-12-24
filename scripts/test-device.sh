@@ -40,9 +40,12 @@ for key in ours theirs; do
 done
 sed "s/localhost:8099/localhost:$port/" tests/device/AndroidManifest.xml >"$work/quiet.xml"
 sed '/UPDATE_PACKAGES_WITHOUT_USER_ACTION/d' "$work/quiet.xml" >"$work/asking.xml"
-build() { # name, version, manifest, key
+# Too large to sit in socket buffers while the app is away.
+mkdir -p "$work/assets"
+dd if=/dev/urandom of="$work/assets/padding.bin" bs=1048576 count=24 2>/dev/null
+build() { # name, version, manifest, key, optional file to add
     "$tools/aapt2" link -I "$platform" --manifest "$work/$3.xml" --version-code "$2" --version-name "$2.0" -o "$work/$1.raw"
-    (cd "$work" && zip -q "$1.raw" classes.dex)
+    (cd "$work" && zip -q -0 "$1.raw" classes.dex ${5:+"$5"})
     "$tools/zipalign" -f 4 "$work/$1.raw" "$work/www/$1.apk"
     "$tools/apksigner" sign --v4-signing-enabled false --ks "$work/$4" --ks-pass pass:android "$work/www/$1.apk"
 }
@@ -50,6 +53,8 @@ build old 1 asking ours &
 build next 2 quiet ours &
 build last 3 quiet ours &
 build foreign 2 quiet theirs &
+build large 4 quiet ours assets/padding.bin &
+build huge 5 quiet ours assets/padding.bin &
 wait
 echo '- Better' >"$work/notes"
 publish() { # apk name, optional jq edit
@@ -60,13 +65,30 @@ publish() { # apk name, optional jq edit
 
 # `python3 -m http.server` looks up its own host name before it listens, which takes 35 seconds on some Macs.
 python3 -I - "$port" "$work/www" >/dev/null 2>"$work/requests" <<'PYTHON' &
-import functools, http.server, socketserver, sys
+import functools, http.server, os, socketserver, sys, time
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def copyfile(self, source, out):
+        # The file "pace" next to the served folder spreads each package over that many seconds.
+        try:
+            pace = float(open(os.path.join(self.directory, "../pace")).read())
+        except FileNotFoundError:
+            pace = 0
+        if not pace or not self.path.endswith(".apk"):
+            return super().copyfile(source, out)
+        pieces = 100
+        size = os.fstat(source.fileno()).st_size // pieces + 1
+        while piece := source.read(size):
+            out.write(piece)
+            out.flush()
+            time.sleep(pace / pieces)
+        self.log_message("SENT %s", self.path)
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[2])
+handler = functools.partial(Handler, directory=sys.argv[2])
 Server(("127.0.0.1", int(sys.argv[1])), handler).serve_forever()
 PYTHON
 server=$!
@@ -211,4 +233,62 @@ if (($("${device[@]}" shell getprop ro.build.version.sdk) < 31)); then press 'Up
 installed 3
 open
 see 'RUNNING 3 since 1'
+
+leave() { # apk to update to; starts its download and goes to the home screen
+    publish "$1"
+    look
+    see AVAILABLE
+    order install
+    see DOWNLOADING
+    "${device[@]}" shell input keyevent HOME
+}
+sent() { # apk name
+    for _ in {1..200}; do
+        if grep -q "SENT /$1.apk" "$work/requests"; then return; fi
+        sleep 0.1
+    done
+    echo "The download stopped while the app was away" >&2
+    return 1
+}
+back() { # version; returns to the app, which installs what arrived meanwhile
+    "${device[@]}" logcat -c
+    "${device[@]}" shell am start -n "$package/.Probe" >/dev/null
+    # Android asks after all when silent updates follow each other too quickly.
+    for _ in {1..100}; do
+        if "${device[@]}" shell dumpsys package "$package" | grep -q "versionCode=$1 "; then return; fi
+        if "${device[@]}" logcat -d -v raw -s probe | grep -q CONFIRMING; then
+            press 'Update|UPDATE'
+            break
+        fi
+        sleep 0.1
+    done
+    installed "$1"
+}
+echo 8 >"$work/pace"
+
+step "A download continues while Android has frozen the app"
+leave large
+if (($("${device[@]}" shell getprop ro.build.version.sdk) >= 34)); then
+    "${device[@]}" shell am freeze --sticky "$package"
+    sent large
+    "${device[@]}" shell am unfreeze --sticky "$package"
+else
+    sent large
+fi
+back 4
+
+step "A download continues after Android ended the app"
+leave huge
+sleep 1
+"${device[@]}" shell am kill "$package"
+if "${device[@]}" shell pidof "$package" >/dev/null; then
+    echo "The app is still running" >&2
+    exit 1
+fi
+sent huge
+back 5
+if (($(grep -c 'GET /huge.apk' "$work/requests") != 1)); then
+    echo "The download started over" >&2
+    exit 1
+fi
 echo "All device checks passed"

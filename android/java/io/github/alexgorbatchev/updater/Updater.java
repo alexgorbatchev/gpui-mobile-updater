@@ -2,6 +2,7 @@ package io.github.alexgorbatchev.updater;
 
 import android.app.Activity;
 import android.app.Application;
+import android.app.DownloadManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -12,9 +13,11 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -22,6 +25,7 @@ import io.github.alexgorbatchev.updater.State.Reason;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -46,6 +50,7 @@ public final class Updater {
     }
 
     private static final String TAG = "updater";
+    private static final int POLL_MS = 250;
 
     private final Engine engine;
 
@@ -89,7 +94,9 @@ public final class Updater {
 
     /**
      * Take the next step towards installing the offered release: ask for permission, open the
-     * settings screen, download and install, or try again after a failure.
+     * settings screen, download and install, or try again after a failure. The download goes on
+     * while the app is away, even if Android ends its process. The app then installs it once it
+     * runs again.
      */
     public void install() {
         engine.install();
@@ -119,6 +126,7 @@ public final class Updater {
         private final Context app;
         private final PackageManager packages;
         private final PackageInstaller installer;
+        private final DownloadManager downloads;
         final String action;
         Engine engine;
 
@@ -136,6 +144,7 @@ public final class Updater {
             this.activity = activity;
             packages = app.getPackageManager();
             installer = packages.getPackageInstaller();
+            downloads = app.getSystemService(DownloadManager.class);
             action = app.getPackageName() + ".UPDATE_STATUS";
         }
 
@@ -256,6 +265,108 @@ public final class Updater {
             }
         }
 
+        // Android freezes an app soon after the user leaves it and closes its connections, so a
+        // download of our own would stop. DownloadManager's belongs to the system and goes on.
+        @Override
+        public void fetch(Release release) throws UpdateException {
+            if (fetching(release)) return;
+            discard();
+            DownloadManager.Request request =
+                    new DownloadManager.Request(Uri.parse(release.url.toString()))
+                            .setTitle(app.getApplicationInfo().loadLabel(packages))
+                            .setDescription(release.versionName)
+                            .setMimeType("application/vnd.android.package-archive");
+            try {
+                long id = downloads.enqueue(request);
+                memory().edit().putLong("download", id).putString("sha256", release.sha256).apply();
+            } catch (RuntimeException error) {
+                // The user can turn the system's download app off.
+                throw new UpdateException(Reason.SYSTEM, "Android refused the download", error);
+            }
+        }
+
+        @Override
+        public boolean fetching(Release release) {
+            return release.sha256.equals(memory().getString("sha256", null));
+        }
+
+        @Override
+        public void discard() {
+            long id = memory().getLong("download", -1);
+            if (id < 0) return;
+            memory().edit().remove("download").remove("sha256").apply();
+            try {
+                downloads.remove(id);
+            } catch (RuntimeException error) {
+                log("Cannot remove download " + id, error);
+            }
+        }
+
+        @Override
+        public boolean receive(Release release, File target, Engine.Progress progress)
+                throws UpdateException {
+            long id = memory().getLong("download", -1);
+            DownloadManager.Query query = new DownloadManager.Query().setFilterById(id);
+            while (true) {
+                int status;
+                int reason;
+                long done;
+                try (Cursor row = downloads.query(query)) {
+                    if (row == null || !row.moveToFirst()) return false;
+                    status = number(row, DownloadManager.COLUMN_STATUS);
+                    reason = number(row, DownloadManager.COLUMN_REASON);
+                    done =
+                            row.getLong(
+                                    row.getColumnIndexOrThrow(
+                                            DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                } catch (RuntimeException error) {
+                    throw new UpdateException(Reason.SYSTEM, "Cannot follow the download", error);
+                }
+                if (done > release.size) {
+                    throw new UpdateException(Reason.DAMAGED, "Download is too large", null);
+                }
+                if (!progress.at(done)) return false;
+                if (status == DownloadManager.STATUS_FAILED) {
+                    throw new UpdateException(cause(reason), "Download failed: " + reason, null);
+                }
+                if (status == DownloadManager.STATUS_SUCCESSFUL) break;
+                try {
+                    Thread.sleep(POLL_MS);
+                } catch (InterruptedException error) {
+                    throw new UpdateException(Reason.SYSTEM, "Interrupted", error);
+                }
+            }
+            try (InputStream in =
+                            new ParcelFileDescriptor.AutoCloseInputStream(
+                                    downloads.openDownloadedFile(id));
+                    OutputStream out = new FileOutputStream(target)) {
+                copy(in, out);
+            } catch (IOException error) {
+                throw new UpdateException(Reason.STORAGE, "Cannot keep the download", error);
+            }
+            return true;
+        }
+
+        private static int number(Cursor row, String column) {
+            return row.getInt(row.getColumnIndexOrThrow(column));
+        }
+
+        private static Reason cause(int error) {
+            switch (error) {
+                case DownloadManager.ERROR_INSUFFICIENT_SPACE:
+                case DownloadManager.ERROR_DEVICE_NOT_FOUND:
+                case DownloadManager.ERROR_FILE_ERROR:
+                    return Reason.STORAGE;
+                default:
+                    return Reason.NETWORK;
+            }
+        }
+
+        private static void copy(InputStream in, OutputStream out) throws IOException {
+            byte[] buffer = new byte[64 << 10];
+            for (int n; (n = in.read(buffer)) >= 0; ) out.write(buffer, 0, n);
+        }
+
         @Override
         public void verify(File apk, Release release) throws UpdateException {
             PackageInfo found = packages.getPackageArchiveInfo(apk.getPath(), signatureFlags());
@@ -294,8 +405,7 @@ public final class Updater {
                 try (PackageInstaller.Session open = installer.openSession(session)) {
                     try (InputStream in = new FileInputStream(apk);
                             OutputStream out = open.openWrite("base.apk", 0, apk.length())) {
-                        byte[] buffer = new byte[64 << 10];
-                        for (int n; (n = in.read(buffer)) >= 0; ) out.write(buffer, 0, n);
+                        copy(in, out);
                         open.fsync(out);
                     }
                     open.commit(results().getIntentSender());

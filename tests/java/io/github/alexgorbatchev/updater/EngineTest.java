@@ -15,6 +15,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -60,9 +63,15 @@ final class EngineTest {
         volatile boolean allowed = true;
         volatile long now;
         volatile Reason verdict;
+        volatile Reason refusal;
         volatile File storage;
         volatile long checkedAt;
         volatile String manifest;
+
+        /** The checksum of the release being downloaded. Outlives the app, like the download. */
+        volatile String download;
+
+        final AtomicInteger started = new AtomicInteger();
 
         @Override
         public long versionCode() {
@@ -113,6 +122,41 @@ final class EngineTest {
         @Override
         public void requestPermission() {
             calls.add("settings");
+        }
+
+        @Override
+        public void fetch(Release release) throws UpdateException {
+            if (refusal != null) throw new UpdateException(refusal, "No", null);
+            if (!fetching(release)) started.incrementAndGet();
+            download = release.sha256;
+        }
+
+        @Override
+        public boolean fetching(Release release) {
+            return release.sha256.equals(download);
+        }
+
+        @Override
+        public boolean receive(Release release, File target, Engine.Progress progress)
+                throws UpdateException {
+            long done = 0;
+            try (InputStream in = release.url.openStream();
+                    OutputStream out = new FileOutputStream(target)) {
+                byte[] buffer = new byte[64 << 10];
+                for (int n; (n = in.read(buffer)) >= 0; ) {
+                    out.write(buffer, 0, n);
+                    done += n;
+                    if (download == null || !progress.at(done)) return false;
+                }
+            } catch (IOException error) {
+                throw new UpdateException(Reason.NETWORK, "No", error);
+            }
+            return true;
+        }
+
+        @Override
+        public void discard() {
+            download = null;
         }
 
         @Override
@@ -256,6 +300,7 @@ final class EngineTest {
         assertEquals(APK.length, done);
         assertEquals(Kind.INSTALLING, state.kind);
         assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+        assertNull(phone.download, "Only the verified copy is kept");
 
         engine.confirming();
         expect(Kind.CONFIRMING);
@@ -457,6 +502,7 @@ final class EngineTest {
         engine.install();
         engine.check();
         engine.cancel();
+        assertNull(phone.download);
         expect(Kind.AVAILABLE);
         stall.countDown();
         stall = null;
@@ -469,36 +515,69 @@ final class EngineTest {
     }
 
     @Test
+    void continuesADownloadThatOutlivedTheApp() throws Exception {
+        offer();
+        phone.download = engine.state().release.sha256;
+        restart();
+        expect(Kind.AVAILABLE);
+        expect(Kind.INSTALLING);
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals(0, phone.started.get(), "It does not start over");
+    }
+
+    @Test
+    void dropsADownloadItCannotContinue() throws Exception {
+        offer();
+        String current = engine.state().release.sha256;
+        phone.allowed = false;
+        phone.download = current;
+        restart();
+        expect(Kind.AVAILABLE);
+        assertNull(phone.download);
+
+        phone.allowed = true;
+        phone.manifest = manifest(11).toString();
+        phone.download = current;
+        restart();
+        assertNull(phone.download);
+        assertTrue(states.isEmpty());
+        assertTrue(calls.isEmpty());
+    }
+
+    @Test
+    void aDownloadRemovedThroughAndroidIsOfferedAgain() throws Exception {
+        offer();
+        stall = new CountDownLatch(1);
+        engine.install();
+        while (next().done < APK.length / 4) {}
+        phone.download = null;
+        stall.countDown();
+        expect(Kind.AVAILABLE);
+        assertTrue(calls.isEmpty());
+    }
+
+    @Test
     void namesTheCauseOfAFailure() throws Exception {
         offer();
         files.remove("/app.apk");
         assertEquals(Reason.NETWORK, failure());
         files.put("/app.apk", new byte[APK.length - 1]);
-        assertEquals(Reason.NETWORK, failure());
+        assertEquals(Reason.DAMAGED, failure());
         files.put("/app.apk", new byte[APK.length + 1]);
         assertEquals(Reason.DAMAGED, failure());
         files.put("/app.apk", new byte[APK.length]);
         assertEquals(Reason.DAMAGED, failure());
         files.put("/app.apk", APK);
-        phone.storage = directory.resolve("missing").toFile();
-        assertEquals(Reason.STORAGE, failure());
-        phone.storage = directory.toFile();
         phone.verdict = Reason.REJECTED;
         assertEquals(Reason.REJECTED, failure());
         phone.verdict = null;
+        phone.refusal = Reason.SYSTEM;
+        phone.storage = Files.createDirectory(directory.resolve("empty")).toFile();
+        assertEquals(Reason.SYSTEM, failure());
+        assertNull(phone.download, "A failed download is not continued");
+        phone.refusal = null;
         engine.install();
         expect(Kind.INSTALLING);
-    }
-
-    @Test
-    void aFullDiskIsAStorageProblem() throws Exception {
-        File full = new File("/dev/full");
-        org.junit.jupiter.api.Assumptions.assumeTrue(full.exists());
-        UpdateException error =
-                assertThrows(
-                        UpdateException.class,
-                        () -> Http.download(parse(manifest(12)), full, done -> true));
-        assertEquals(Reason.STORAGE, error.reason);
     }
 
     @Test
@@ -534,6 +613,6 @@ final class EngineTest {
             assertThrows(JSONException.class, () -> parse(manifest), change.toString());
         }
         assertTrue(Http.allowed(new URL("https://example.com/app.apk")));
-        assertThrows(java.io.IOException.class, () -> Http.text(new URL("ftp://127.0.0.1/a")));
+        assertThrows(IOException.class, () -> Http.text(new URL("ftp://127.0.0.1/a")));
     }
 }

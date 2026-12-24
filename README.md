@@ -5,7 +5,7 @@
 - **Checks only when asked**: Does nothing by default. Your app checks on demand, on a schedule such as once a week, or both.
 - **Finds updates**: Reads a small manifest attached to the latest GitHub release. No server, account or API token is needed.
 - **Verifies before installing**: Checks the size, SHA-256, package name, version and signer, and refuses anything that is not a newer version of the same app.
-- **Handles Android's side**: Walks through the permission to install apps, the confirmation, cancellation and interrupted downloads.
+- **Handles Android's side**: Walks through the permission to install apps, the confirmation and cancellation, and keeps downloading while the app is away.
 - **Leaves the interface to you**: Reports what is happening as a single state. Your app decides what to draw and when.
 - **Packages without Gradle**: Ships as a few Java files to compile next to your own, plus an optional Rust crate.
 
@@ -26,8 +26,10 @@
 - The first update needs a one-time permission. `install` first reports `Permission`, so the app can explain why. Calling it again opens the settings screen. The update continues when the user returns with permission granted.
 - Android 12 and later can skip the confirmation for an app that updates itself, if the app declares `UPDATE_PACKAGES_WITHOUT_USER_ACTION` and targets a recent enough SDK. Otherwise the state becomes `Confirming` while Android asks.
 - Android does not reopen the app after replacing it. Tell the user to open it again.
-- The APK is stored in the app's cache folder and is removed once a check finds it is no longer needed. A verified download is kept if the user declines, so trying again does not download it twice. An interrupted download starts over.
-- Downloads run only while the process is alive. Nothing is scheduled in the background.
+- The APK is stored in the app's cache folder and is removed once a check finds it is no longer needed. A verified download is kept if the user declines, so trying again does not download it twice.
+- Android's `DownloadManager` fetches the APK, so a download goes on while the app is in the background, and even if Android ends its process. Android shows its progress in a notification. The app installs the update once it runs again: when the user returns to it, or when it next starts an updater.
+- A download waits while the device is offline and picks up where it stopped. The state stays `Downloading` meanwhile. Removing the download through Android's notification has the effect of `cancel`.
+- Checks run only while the app does. Nothing schedules them in the background.
 - Android itself also refuses an APK with a different signer or a lower version. The updater checks first so that it can report a clear reason.
 - Google's developer verification does not cover direct installs yet. Once it does, updates to an unregistered app will fail unless they are installed over ADB or the user has turned on Android's one-time "advanced flow" on the device. See the [developer verification FAQ](https://developer.android.com/developer-verification/guides/faq).
 - A manifest entry this version cannot read, such as an encrypted package or a later schema, counts as no update.

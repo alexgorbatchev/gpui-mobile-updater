@@ -220,6 +220,11 @@ public final class Updater {
         }
 
         @Override
+        public File installedApk() {
+            return new File(app.getApplicationInfo().sourceDir);
+        }
+
+        @Override
         public long now() {
             return System.currentTimeMillis();
         }
@@ -275,7 +280,10 @@ public final class Updater {
                     new DownloadManager.Request(Uri.parse(release.url.toString()))
                             .setTitle(app.getApplicationInfo().loadLabel(packages))
                             .setDescription(release.versionName)
-                            .setMimeType("application/vnd.android.package-archive");
+                            .setMimeType(
+                                    release.base == null
+                                            ? "application/vnd.android.package-archive"
+                                            : "application/octet-stream");
             try {
                 long id = downloads.enqueue(request);
                 memory().edit().putLong("download", id).putString("sha256", release.sha256).apply();

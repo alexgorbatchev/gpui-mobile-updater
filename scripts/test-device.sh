@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Drive real updates of a small test app on an emulator or a test phone. Covers
 # the Java that depends on Android: verification, permission, confirmation and
-# installation. Set PORT if 8099 is taken.
+# installation, of whole packages and of patches. Set PORT if 8099 is taken.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/sdk.sh
@@ -43,25 +43,78 @@ sed '/UPDATE_PACKAGES_WITHOUT_USER_ACTION/d' "$work/quiet.xml" >"$work/asking.xm
 # Too large to sit in socket buffers while the app is away.
 mkdir -p "$work/assets"
 dd if=/dev/urandom of="$work/assets/padding.bin" bs=1048576 count=24 2>/dev/null
+abi=$("${device[@]}" shell getprop ro.product.cpu.abi)
+case $abi in
+    arm64-v8a) target=aarch64-linux-android ;;
+    x86_64) target=x86_64-linux-android ;;
+    *) echo "No native library for $abi" >&2; exit 1 ;;
+esac
+signed() { # apk, key
+    "$tools/apksigner" sign --v4-signing-enabled false --ks "$work/$2" --ks-pass pass:android "$1"
+}
 build() { # name, version, manifest, key, optional file to add
     "$tools/aapt2" link -I "$platform" --manifest "$work/$3.xml" --version-code "$2" --version-name "$2.0" -o "$work/$1.raw"
     (cd "$work" && zip -q -0 "$1.raw" classes.dex ${5:+"$5"})
     "$tools/zipalign" -f 4 "$work/$1.raw" "$work/www/$1.apk"
-    "$tools/apksigner" sign --v4-signing-enabled false --ks "$work/$4" --ks-pass pass:android "$work/www/$1.apk"
+    signed "$work/www/$1.apk" "$4"
 }
+build_native() { # name, version, zip option for the library, manifest
+    local folder=$work/native-$1
+    mkdir -p "$folder/lib/$abi"
+    PADDING=$work/assets/padding.bin VERSION=$2 rustc --edition 2024 --crate-type cdylib --crate-name probe \
+        --target "$target" -O -C panic=abort -C linker=rust-lld -C linker-flavor=ld.lld \
+        -C link-args='-z max-page-size=16384 -soname libprobe.so' \
+        -o "$folder/lib/$abi/libprobe.so" tests/device/library.rs
+    "$tools/aapt2" link -I "$platform" --manifest "$work/$4.xml" --version-code "$2" --version-name "$2.0" -o "$folder/app.raw"
+    (cd "$work" && zip -q "$folder/app.raw" classes.dex)
+    (cd "$folder" && zip -q "$3" -r app.raw lib)
+    "$tools/zipalign" -f -P 16 4 "$folder/app.raw" "$work/www/$1.apk"
+    signed "$work/www/$1.apk" ours
+}
+sed 's/<application /&android:extractNativeLibs="false" /' "$work/quiet.xml" >"$work/packed.xml"
 build old 1 asking ours &
 build next 2 quiet ours &
 build last 3 quiet ours &
 build foreign 2 quiet theirs &
 build large 4 quiet ours assets/padding.bin &
-build huge 5 quiet ours assets/padding.bin &
+# These compress their native library, as an app with android:extractNativeLibs="true" does.
+build_native huge 5 -6 quiet &
+build_native squeezed 6 -6 quiet &
+build_native squeezed-again 7 -6 quiet &
+# These do not, which is the default of the Android Gradle plugin.
+build_native mapped 8 -0 packed &
+build_native mapped-again 9 -0 packed &
 wait
 echo '- Better' >"$work/notes"
-publish() { # apk name, optional jq edit
-    scripts/manifest.sh --notes "$work/notes" --base-url "http://localhost:$port" --output "$work/new.json" "$work/www/$1.apk"
-    jq -e '.minSdk == 26' "$work/new.json" >/dev/null || { echo "Wrong minSdk in the manifest" >&2; return 1; }
-    jq "${2:-.}" "$work/new.json" >"$work/www/update.json"
+describe() { # apk name, more options; writes its manifest next to the published files
+    local name=$1
+    shift
+    mkdir -p "$work/made/$name"
+    scripts/manifest.sh --notes "$work/notes" --base-url "http://localhost:$port" \
+        --output "$work/made/$name/update.json" "$@" "$work/www/$name.apk" >"$work/made/$name/patches"
+    jq -e '.minSdk == 26' "$work/made/$name/update.json" >/dev/null || { echo "Wrong minSdk in the manifest" >&2; return 1; }
 }
+publish() { # apk name, optional jq edit
+    [[ -f $work/made/$1/patches ]] || describe "$1"
+    jq "${2:-.}" "$work/made/$1/update.json" >"$work/www/update.json"
+}
+describe_patched() { # apk name, previous apk name, --stored if the patch gives an uncompressed copy
+    local options=(--previous "$work/www/$2.apk")
+    if [[ ${3:-} == --stored ]]; then
+        scripts/stored.sh "$work/www/$1.apk" "$work/$1-copy.apk" --ks "$work/ours" --ks-pass pass:android
+        options+=(--stored "$work/$1-copy.apk")
+    fi
+    describe "$1" "${options[@]}"
+    mv "$work/made/$1/"*.patch "$work/www/"
+}
+scripts/apk-patch.sh build
+pids=()
+describe_patched last next & pids+=($!)
+describe_patched squeezed huge --stored & pids+=($!)
+describe_patched squeezed-again squeezed --stored & pids+=($!)
+describe_patched mapped squeezed-again & pids+=($!)
+describe_patched mapped-again mapped & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
 
 # `python3 -m http.server` looks up its own host name before it listens, which takes 35 seconds on some Macs.
 python3 -I - "$port" "$work/www" >/dev/null 2>"$work/requests" <<'PYTHON' &
@@ -69,12 +122,12 @@ import functools, http.server, os, socketserver, sys, time
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def copyfile(self, source, out):
-        # The file "pace" next to the served folder spreads each package over that many seconds.
+        # The file "pace" next to the served folder spreads each package or patch over that many seconds.
         try:
             pace = float(open(os.path.join(self.directory, "../pace")).read())
         except FileNotFoundError:
             pace = 0
-        if not pace or not self.path.endswith(".apk"):
+        if not pace or not self.path.endswith((".apk", ".patch")):
             return super().copyfile(source, out)
         pieces = 100
         size = os.fstat(source.fileno()).st_size // pieces + 1
@@ -125,6 +178,14 @@ expect() { # number of checks so far
     sleep 1
     if (($(requests) != $1)); then
         echo "Expected $1 checks, saw $(requests)" >&2
+        return 1
+    fi
+}
+fetched() { # file, how often
+    local times
+    times=$(grep -c "GET /$1 " "$work/requests" || true)
+    if ((times != $2)); then
+        echo "Expected $2 downloads of $1, saw $times" >&2
         return 1
     fi
 }
@@ -222,7 +283,7 @@ see CONFIRMING
 press 'Update|UPDATE'
 installed 2
 
-step "An update without a confirmation, keeping saved data"
+step "An update without a confirmation, keeping saved data, through a patch"
 publish last
 open
 see 'RUNNING 2 since 1'
@@ -231,6 +292,8 @@ see AVAILABLE
 order install
 if (($("${device[@]}" shell getprop ro.build.version.sdk) < 31)); then press 'Update|UPDATE|Install|INSTALL'; fi
 installed 3
+fetched last-from-2.patch 1
+fetched last.apk 0
 open
 see 'RUNNING 3 since 1'
 
@@ -242,9 +305,9 @@ leave() { # apk to update to; starts its download and goes to the home screen
     see DOWNLOADING
     "${device[@]}" shell input keyevent HOME
 }
-sent() { # apk name
+sent() { # file
     for _ in {1..200}; do
-        if grep -q "SENT /$1.apk" "$work/requests"; then return; fi
+        if grep -q "SENT /$1" "$work/requests"; then return; fi
         sleep 0.1
     done
     echo "The download stopped while the app was away" >&2
@@ -253,6 +316,9 @@ sent() { # apk name
 back() { # version; returns to the app, which installs what arrived meanwhile
     "${device[@]}" logcat -c
     "${device[@]}" shell am start -n "$package/.Probe" >/dev/null
+    arrive "$1"
+}
+arrive() { # version
     # Android asks after all when silent updates follow each other too quickly.
     for _ in {1..100}; do
         if "${device[@]}" shell dumpsys package "$package" | grep -q "versionCode=$1 "; then return; fi
@@ -266,6 +332,16 @@ back() { # version; returns to the app, which installs what arrived meanwhile
 }
 echo 8 >"$work/pace"
 
+frozen() { # file; waits for its download while the app is frozen
+    if (($("${device[@]}" shell getprop ro.build.version.sdk) >= 34)); then
+        "${device[@]}" shell am freeze --sticky "$package"
+        sent "$1"
+        "${device[@]}" shell am unfreeze --sticky "$package"
+    else
+        sent "$1"
+    fi
+}
+
 step "A download continues while Android has frozen the app"
 leave large
 for _ in {1..30}; do
@@ -274,13 +350,7 @@ for _ in {1..30}; do
     sleep 0.1
 done
 ((notices)) || { echo "Android shows no download notification" >&2; exit 1; }
-if (($("${device[@]}" shell getprop ro.build.version.sdk) >= 34)); then
-    "${device[@]}" shell am freeze --sticky "$package"
-    sent large
-    "${device[@]}" shell am unfreeze --sticky "$package"
-else
-    sent large
-fi
+frozen large.apk
 back 4
 
 step "A download continues after Android ended the app"
@@ -291,10 +361,59 @@ if "${device[@]}" shell pidof "$package" >/dev/null; then
     echo "The app is still running" >&2
     exit 1
 fi
-sent huge
+sent huge.apk
 back 5
-if (($(grep -c 'GET /huge.apk' "$work/requests") != 1)); then
-    echo "The download started over" >&2
-    exit 1
-fi
+fetched huge.apk 1
+
+runs() { # version, file that has to be the installed package
+    local path
+    open
+    see "RUNNING $1 since 1"
+    see "LIBRARY $1"
+    path=$("${device[@]}" shell pm path "$package" | sed 's/^package://')
+    if [[ $("${device[@]}" shell sha256sum "$path" | cut -c1-64) != "$(sha256sum "$2" | cut -c1-64)" ]]; then
+        echo "The installed package is not $2" >&2
+        return 1
+    fi
+}
+runs 5 "$work/www/huge.apk"
+
+step "A patch arrives while Android has frozen the app"
+leave squeezed
+frozen squeezed-from-5.patch
+back 6
+fetched squeezed.apk 0
+runs 6 "$work/squeezed-copy.apk"
+rm "$work/pace"
+
+step "A patch applies to a package that a patch made"
+publish squeezed-again
+look
+see AVAILABLE
+order install
+arrive 7
+fetched squeezed-again-from-6.patch 1
+fetched squeezed-again.apk 0
+runs 7 "$work/squeezed-again-copy.apk"
+
+step "The whole package replaces a patch that does not apply"
+# This patch is for the published package, and the last step installed its copy.
+publish mapped
+look
+see AVAILABLE
+order install
+arrive 8
+fetched mapped-from-7.patch 1
+fetched mapped.apk 1
+runs 8 "$work/www/mapped.apk"
+
+step "A patch for an app that does not compress its library"
+publish mapped-again
+look
+see AVAILABLE
+order install
+arrive 9
+fetched mapped-again-from-8.patch 1
+fetched mapped-again.apk 0
+runs 9 "$work/www/mapped-again.apk"
 echo "All device checks passed"

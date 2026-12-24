@@ -63,8 +63,8 @@ final class Http {
         }
     }
 
-    static boolean matches(File file, Release release) {
-        if (file.length() != release.size) return false;
+    static boolean matches(File file, long size, String sha256) {
+        if (file.length() != size) return false;
         MessageDigest digest = sha256();
         try (InputStream in = new FileInputStream(file)) {
             byte[] buffer = new byte[64 << 10];
@@ -72,7 +72,7 @@ final class Http {
         } catch (IOException error) {
             return false;
         }
-        return hex(digest).equals(release.sha256);
+        return hex(digest).equals(sha256);
     }
 
     private static MessageDigest sha256() {

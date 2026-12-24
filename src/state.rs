@@ -5,7 +5,9 @@ pub struct Update {
     pub version: String,
     /// What changed, as plain text.
     pub notes: String,
-    /// Size of the download in bytes.
+    /// Size of the download in bytes. That is less than the app if there is a
+    /// patch for the installed version. If the patch fails, the release is
+    /// reported again with the size of the whole package.
     pub size: u64,
 }
 

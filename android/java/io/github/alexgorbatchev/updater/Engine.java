@@ -32,6 +32,9 @@ final class Engine {
         /** Private, disposable storage used by nothing else. */
         File directory();
 
+        /** The APK of the running app. */
+        File installedApk();
+
         /** Wall-clock milliseconds, comparable after a restart. */
         long now();
 
@@ -49,10 +52,13 @@ final class Engine {
         /** Open the settings screen that allows installs from this app. */
         void requestPermission();
 
-        /** Start downloading, or continue with a download of the same release. Must not block. */
+        /**
+         * Start downloading, or continue with the same download. Must not block. A release with a
+         * patch and the same release without it are different downloads.
+         */
         void fetch(Release release) throws UpdateException;
 
-        /** Whether this release is being downloaded, or was when the app last ran. */
+        /** Whether this is being downloaded, or was when the app last ran. */
         boolean fetching(Release release);
 
         /**
@@ -119,13 +125,19 @@ final class Engine {
      * outlived the app.
      */
     synchronized void restore() {
+        // The app may have ended in the middle of an update.
+        for (File file : files()) if (temporary(file)) file.delete();
         String text = device.manifest();
         if (text == null) return;
         try {
             Release found = parse(text);
+            // The patch failed before the app ended.
+            if (found != null && found.whole != null && device.fetching(found.whole)) {
+                found = found.whole;
+            }
             boolean unfinished = found != null && device.fetching(found) && device.canInstall();
             offer(found, false);
-            if (unfinished) begin();
+            if (unfinished) begin(found);
             else device.discard();
         } catch (IOException | JSONException error) {
             device.log("Cannot read the last manifest", error);
@@ -134,7 +146,7 @@ final class Engine {
 
     /** The app came to the foreground. */
     synchronized void resumed() {
-        if (state.kind == Kind.PERMISSION && device.canInstall()) begin();
+        if (state.kind == Kind.PERMISSION && device.canInstall()) begin(state.release);
         else checkIfDue();
     }
 
@@ -216,7 +228,7 @@ final class Engine {
         if (state.release == null
                 || state.kind == Kind.DOWNLOADING
                 || state.kind == Kind.INSTALLING) return;
-        if (device.canInstall()) begin();
+        if (device.canInstall()) begin(state.release);
         else if (state.kind == Kind.PERMISSION) device.requestPermission();
         else set(Kind.PERMISSION);
     }
@@ -230,19 +242,33 @@ final class Engine {
         set(Kind.AVAILABLE);
     }
 
-    private void begin() {
+    private void begin(Release wanted) {
         int id = ++attempt;
-        Release release = state.release;
+        Release release = usable(wanted);
         device.abandon();
-        set(Kind.DOWNLOADING);
+        set(Kind.DOWNLOADING, release, 0, Reason.NONE);
         start(() -> run(id, release));
     }
 
+    /** Leaves the patch out if the APK is here already or there is no room to apply the patch. */
+    private Release usable(Release release) {
+        if (release.whole == null || apk(release).exists()) return release;
+        // The unpacked app, the new APK and Android's copy of that.
+        long room = 3 * release.apkSize;
+        boolean fits = device.directory().getUsableSpace() >= room;
+        return fits && !apk(release.whole).exists() ? release : release.whole;
+    }
+
+    private File apk(Release release) {
+        return new File(device.directory(), release.versionCode + "-" + release.apkSha256);
+    }
+
     private void run(int id, Release release) {
-        File apk = new File(device.directory(), release.versionCode + "-" + release.sha256);
+        File apk = apk(release);
         File part = new File(device.directory(), "part-" + id);
+        File result = new File(device.directory(), "part-" + id + "-result");
         try {
-            if (!Http.matches(apk, release)) {
+            if (!Http.matches(apk, release.apkSize, release.apkSha256)) {
                 synchronized (this) {
                     if (id != attempt) return;
                     device.fetch(release);
@@ -251,10 +277,11 @@ final class Engine {
                     stopped(id);
                     return;
                 }
-                if (!Http.matches(part, release)) {
+                if (!Http.matches(part, release.size, release.sha256)) {
                     throw new UpdateException(Reason.DAMAGED, "Download does not match", null);
                 }
-                if (!part.renameTo(apk)) {
+                if (release.base != null && !patch(id, release, part, result)) return;
+                if (!(release.base == null ? part : result).renameTo(apk)) {
                     throw new UpdateException(Reason.STORAGE, "Cannot keep the download", null);
                 }
             }
@@ -270,11 +297,44 @@ final class Engine {
             synchronized (this) {
                 if (id != attempt) return;
                 device.discard();
-                set(Kind.FAILED, release, 0, error.reason);
+                fail(release, error.reason);
             }
         } finally {
             part.delete();
+            result.delete();
         }
+    }
+
+    /** Returns false if the update was abandoned meanwhile. */
+    private boolean patch(int id, Release release, File patch, File result) throws UpdateException {
+        File scratch = new File(device.directory(), "part-" + id + "-base");
+        try {
+            if (!Patch.apply(
+                    device.installedApk(),
+                    release.base,
+                    patch,
+                    scratch,
+                    result,
+                    release.apkSize,
+                    () -> progress(id, release.size))) return false;
+        } catch (IOException | RuntimeException error) {
+            throw new UpdateException(Reason.DAMAGED, "Cannot apply the patch", error);
+        }
+        if (!Http.matches(result, release.apkSize, release.apkSha256)) {
+            throw new UpdateException(Reason.DAMAGED, "The patch made another package", null);
+        }
+        return true;
+    }
+
+    /** Report the failure, or start over with the whole APK if this was a patch. */
+    private void fail(Release release, Reason reason) {
+        // A device that does not allow the update would refuse the whole APK too.
+        if (release.whole == null || reason == Reason.BLOCKED) {
+            set(Kind.FAILED, release, 0, reason);
+            return;
+        }
+        apk(release).delete();
+        begin(release.whole);
     }
 
     /** The download is gone. Unless that was cancel(), the user removed it through Android. */
@@ -303,18 +363,27 @@ final class Engine {
     synchronized void finished(Reason reason) {
         if (state.kind != Kind.INSTALLING && state.kind != Kind.CONFIRMING) return;
         if (reason == Reason.NONE) set(Kind.AVAILABLE);
-        else set(Kind.FAILED, state.release, 0, reason);
+        else fail(state.release, reason);
     }
 
     /** Remove packages that are installed already or were superseded. */
     private void sweep(Release keep) {
-        File[] files = device.directory().listFiles();
-        if (files == null) return;
-        for (File file : files) {
-            String name = file.getName();
-            if (name.startsWith("part-")) continue;
-            if (keep == null || !name.equals(keep.versionCode + "-" + keep.sha256)) file.delete();
+        for (File file : files()) {
+            boolean kept =
+                    keep != null
+                            && (file.equals(apk(keep))
+                                    || (keep.whole != null && file.equals(apk(keep.whole))));
+            if (!kept && !temporary(file)) file.delete();
         }
+    }
+
+    private File[] files() {
+        File[] files = device.directory().listFiles();
+        return files == null ? new File[0] : files;
+    }
+
+    private static boolean temporary(File file) {
+        return file.getName().startsWith("part-");
     }
 
     private static void start(Runnable work) {

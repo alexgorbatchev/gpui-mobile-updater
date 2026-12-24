@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Write the release manifest that installed apps check.
 #
-#   scripts/manifest.sh --notes NOTES.md --base-url URL --output update.json APK...
+#   scripts/manifest.sh --notes NOTES.md --base-url URL --output update.json
+#       [--previous OLD.apk]... [--stored COPY.apk]... APK...
 #
 # Pass the signed APKs exactly as they will be published. URL is the folder they
 # are downloaded from, such as
 # https://github.com/OWNER/REPO/releases/download/v1.4.0
+#
+# Each --previous APK, as it was published, gets a patch that updates it to the
+# new APK for the same ABIs. The patches are written next to the manifest, and
+# their paths are printed. Attach them to the release too. This needs Rust, and
+# for each patch about 20 times the unpacked size of the APK in memory.
+#
+# If the new APK compresses its native libraries, also pass the copy that
+# scripts/stored.sh makes of it. Do not publish the copy.
 #
 # NOTES.md may be the Markdown release notes. Headings and inline markup are
 # removed, because apps show the notes as plain text.
@@ -20,15 +29,17 @@ fail() {
     exit 1
 }
 
-notes='' base='' output='' apks=()
+notes='' base='' output='' apks=() previous=() stored=()
 while (($#)); do
     case $1 in
-        --notes | --base-url | --output)
+        --notes | --base-url | --output | --previous | --stored)
             (($# > 1)) || usage
             case $1 in
                 --notes) notes=$2 ;;
                 --base-url) base=${2%/} ;;
                 --output) output=$2 ;;
+                --previous) previous+=("$2") ;;
+                --stored) stored+=("$2") ;;
             esac
             shift 2
             ;;
@@ -47,30 +58,109 @@ sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
 tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
 [[ -x $tools/aapt2 && -x $tools/apksigner ]] || fail "Install the Android build tools or set ANDROID_HOME"
 
-identity='' packages='{}' code='' name='' minimum=''
-for apk in "${apks[@]}"; do
-    [[ -f $apk ]] || fail "No such file: $apk"
-    badging=$("$tools/aapt2" dump badging "$apk")
-    signer=$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p' | sort)
+# Sets signer, package, code, name, minimum and abis.
+identify() {
+    local badging
+    [[ -f $1 ]] || fail "No such file: $1"
+    badging=$("$tools/aapt2" dump badging "$1")
+    signer=$("$tools/apksigner" verify --print-certs "$1" | sed -n 's/.*certificate SHA-256 digest: //p' | sort)
     package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$badging")
     code=$(sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" <<<"$badging")
     name=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<<"$badging")
     minimum=$(sed -nE "s/^(minSdkVersion|sdkVersion):'([^']*)'.*/\2/p" <<<"$badging")
-    [[ -n $signer && -n $package && -n $code && -n $name ]] || fail "Cannot identify $apk"
-    current="$package $code $name ${minimum:=1} $signer"
-    [[ -z $identity || $identity == "$current" ]] ||
-        fail "$apk has another package, version, minimum SDK or signer than the first APK"
-    identity=$current
+    minimum=${minimum:-1}
+    [[ -n $signer && -n $package && -n $code && -n $name ]] || fail "Cannot identify $1"
     abis=$(sed -n "s/^native-code: //p" <<<"$badging" | tr -d "'")
-    for abi in ${abis:-universal}; do
-        jq -e --arg abi "$abi" 'has($abi) | not' <<<"$packages" >/dev/null || fail "Two APKs support $abi"
-        packages=$(jq --arg abi "$abi" --arg url "$base/$(basename "$apk")" \
-            --arg sum "$(sha256sum "$apk" | cut -c1-64)" --argjson size "$(wc -c <"$apk")" \
-            '.[$abi] = {url: $url, size: $size, sha256: $sum}' <<<"$packages")
+    abis=${abis:-universal}
+}
+describe() { # file; prints its entry for the manifest
+    jq -n --arg url "$base/$(basename "$1")" --arg sum "$(sha256sum "$1" | cut -c1-64)" \
+        --argjson size "$(wc -c <"$1")" '{url: $url, size: $size, sha256: $sum}'
+}
+find_apk() { # ABIs; sets n to the number of the APK for them
+    for n in "${!apks[@]}"; do [[ ${supports[n]} != "$1" ]] || return 0; done
+    return 1
+}
+
+# For each APK, the ABIs it supports, what a patch produces and where patches start.
+supports=() targets=() patches=()
+for i in "${!apks[@]}"; do
+    identify "${apks[i]}"
+    ((i)) || release=("$package" "$code" "$name" "$minimum" "$signer")
+    [[ "$package $code $name $minimum $signer" == "${release[*]}" ]] ||
+        fail "${apks[i]} has another package, version, minimum SDK or signer than the first APK"
+    for abi in $abis; do
+        [[ " ${supports[*]-} " != *" $abi "* ]] || fail "Two APKs support $abi"
+    done
+    supports+=("$abis")
+    targets+=("${apks[i]}")
+    patches+=('{}')
+done
+
+tool=$(dirname "$0")/apk-patch.sh
+for copy in ${stored[@]+"${stored[@]}"}; do
+    identify "$copy"
+    [[ "$package $code $name $minimum $signer" == "${release[*]}" ]] ||
+        fail "$copy has another package, version, minimum SDK or signer than the APKs"
+    find_apk "$abis" || fail "$copy is for other ABIs than any APK"
+    "$tool" same "${apks[n]}" "$copy"
+    targets[n]=$copy
+done
+
+make_patch() { # old APK; prints the number of the new one, the old version and the patch
+    local kind=contents patch
+    identify "$1"
+    [[ $package == "${release[0]}" && $signer == "${release[4]}" ]] ||
+        fail "$1 has another package or signer than the APKs"
+    ((code < release[1])) || fail "$1 is not older than the APKs"
+    find_apk "$abis" || {
+        echo "manifest.sh: No patch from $1, because no APK is for the same ABIs" >&2
+        return
+    }
+    [[ ${targets[n]} != "${apks[n]}" ]] || kind=apk
+    patch=$(dirname "$output")/$(basename "${apks[n]}" .apk)-from-$code.patch
+    "$tool" diff "$kind" "$1" "${targets[n]}" "$patch"
+    if (($(wc -c <"$patch") >= $(wc -c <"${apks[n]}"))); then
+        rm "$patch"
+        echo "manifest.sh: No patch from $1, because it would be larger than ${apks[n]}" >&2
+        [[ $kind == contents ]] ||
+            echo "manifest.sh: If that compresses its native libraries, see scripts/stored.sh" >&2
+        return
+    fi
+    printf '%s\t%s\t%s\n' "$n" "$code" "$patch"
+}
+if ((${#previous[@]})); then
+    "$tool" build
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    jobs=() failed=0
+    for i in "${!previous[@]}"; do
+        make_patch "${previous[i]}" >"$work/$i" &
+        jobs+=($!)
+    done
+    for job in "${jobs[@]}"; do wait "$job" || failed=1; done
+    ((!failed)) || fail "Not every patch could be made"
+    while IFS=$'\t' read -r n code patch; do
+        patches[n]=$(jq --arg code "$code" --argjson patch "$(describe "$patch")" '.[$code] = $patch' <<<"${patches[n]}")
+        echo "$patch"
+    done < <(cat "$work"/*)
+fi
+
+packages='{}'
+for i in "${!apks[@]}"; do
+    entry=$(describe "${apks[i]}")
+    if [[ ${patches[i]} != '{}' ]]; then
+        kind=contents
+        [[ ${targets[i]} != "${apks[i]}" ]] || kind=apk
+        entry=$(jq --arg base "$kind" --argjson target "$(describe "${targets[i]}")" --argjson from "${patches[i]}" \
+            '.patches = {base: $base} + ($target | del(.url)) + {from: $from}' <<<"$entry")
+    fi
+    for abi in ${supports[i]}; do
+        packages=$(jq --arg abi "$abi" --argjson entry "$entry" '.[$abi] = $entry' <<<"$packages")
     done
 done
 
 text=$(sed -E -e '/^#+ /d' -e 's/\*\*|`//g' -e 's/\[([^]]*)\]\([^)]*\)/\1/g' -e 's/^[*-] /• /' "$notes" |
     sed -e '/./,$!d')
-jq -n --argjson code "$code" --arg name "$name" --argjson min "$minimum" --arg notes "$text" --argjson apks "$packages" \
+jq -n --argjson code "${release[1]}" --arg name "${release[2]}" --argjson min "${release[3]}" --arg notes "$text" --argjson apks "$packages" \
     '{schema: 1, versionCode: $code, versionName: $name, minSdk: $min, notes: $notes, apks: $apks}' >"$output"

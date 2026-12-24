@@ -11,7 +11,7 @@ setup:
 
 # Run the Rust tests; an optional filter narrows them
 test-rust *filter:
-    cargo test --locked -- "$@"
+    cargo test --locked --all-features -- "$@"
 
 # Run the desktop Java tests and their coverage gate; JUnit options narrow them
 test-java *options:
@@ -29,9 +29,9 @@ test: test-rust test-java
 test-affected base="":
     bash scripts/test-affected.sh {{ quote(base) }}
 
-# Require 90% line and function coverage of the portable Rust
+# Require 90% line and function coverage of the portable Rust and the release tool
 coverage:
-    cargo llvm-cov --locked --fail-under-lines 90 --fail-under-functions 90
+    cargo llvm-cov --locked --all-features --fail-under-lines 90 --fail-under-functions 90
 
 # Apply formatting
 fmt:
@@ -45,7 +45,7 @@ fmt-check:
 
 # Check the Rust for desktop and Android with warnings as errors
 lint:
-    cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
     cargo clippy --locked --target aarch64-linux-android -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --target aarch64-linux-android
 

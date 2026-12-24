@@ -14,21 +14,53 @@ public final class Release {
     public final long versionCode;
     public final String versionName;
     public final String notes;
+
+    /**
+     * Bytes to download. That is a patch if the release has one for the installed version, and
+     * otherwise the APK. If a patch fails, the release is reported again with the size of the APK.
+     */
     public final long size;
+
     final String sha256;
     final URL url;
 
-    private Release(JSONObject release, JSONObject apk)
+    /** The package to install. The same as the download unless that is a patch. */
+    final long apkSize;
+
+    final String apkSha256;
+
+    /** What the patch applies to, or null without one. */
+    final Patch.Base base;
+
+    /** This release without its patch, or null without one. */
+    final Release whole;
+
+    private Release(
+            JSONObject release, JSONObject download, JSONObject apk, Patch.Base base, Release whole)
             throws JSONException, MalformedURLException {
         versionCode = release.getLong("versionCode");
         versionName = release.getString("versionName");
         notes = release.optString("notes");
-        size = apk.getLong("size");
-        sha256 = apk.getString("sha256");
-        url = new URL(apk.getString("url"));
-        if (size <= 0 || size > MAX_BYTES) throw new JSONException("Unusable size " + size);
-        if (!sha256.matches("[0-9a-f]{64}")) throw new JSONException("Unusable SHA-256");
+        size = size(download);
+        sha256 = sha256(download);
+        url = new URL(download.getString("url"));
         if (!Http.allowed(url)) throw new JSONException("Downloads must use HTTPS");
+        apkSize = size(apk);
+        apkSha256 = sha256(apk);
+        this.base = base;
+        this.whole = whole;
+    }
+
+    private static long size(JSONObject file) throws JSONException {
+        long size = file.getLong("size");
+        if (size <= 0 || size > MAX_BYTES) throw new JSONException("Unusable size " + size);
+        return size;
+    }
+
+    private static String sha256(JSONObject file) throws JSONException {
+        String sha256 = file.getString("sha256");
+        if (!sha256.matches("[0-9a-f]{64}")) throw new JSONException("Unusable SHA-256");
+        return sha256;
     }
 
     /**
@@ -44,11 +76,39 @@ public final class Release {
         JSONObject apks = release.getJSONObject("apks");
         for (String abi : abis) {
             JSONObject apk = apks.optJSONObject(abi);
-            if (apk != null) return apk.has("encryption") ? null : new Release(release, apk);
+            if (apk != null) return choose(release, apk, installed);
         }
         JSONObject universal = apks.optJSONObject("universal");
-        return universal == null || universal.has("encryption")
-                ? null
-                : new Release(release, universal);
+        return universal == null ? null : choose(release, universal, installed);
+    }
+
+    private static Release choose(JSONObject release, JSONObject apk, long installed)
+            throws JSONException, MalformedURLException {
+        if (apk.has("encryption")) return null;
+        Release whole = new Release(release, apk, apk, null, null);
+        try {
+            JSONObject patches = apk.optJSONObject("patches");
+            if (patches == null) return whole;
+            JSONObject patch = patches.getJSONObject("from").optJSONObject("" + installed);
+            Patch.Base base = base(patches.getString("base"));
+            if (patch == null || base == null) return whole;
+            Release patched = new Release(release, patch, patches, base, whole);
+            return patched.size < whole.size ? patched : whole;
+        } catch (JSONException | MalformedURLException error) {
+            // The APK is described well enough to do without the patch.
+            return whole;
+        }
+    }
+
+    /** Returns null for a kind that a later version introduced. */
+    private static Patch.Base base(String name) {
+        switch (name) {
+            case "contents":
+                return Patch.Base.CONTENTS;
+            case "apk":
+                return Patch.Base.APK;
+            default:
+                return null;
+        }
     }
 }

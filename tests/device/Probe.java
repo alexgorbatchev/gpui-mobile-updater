@@ -24,6 +24,7 @@ public final class Probe extends Activity {
             throw new IllegalStateException(error);
         }
         if (first == 0) saved.edit().putInt("first", version).commit();
+        Log.i("probe", "LIBRARY " + loaded());
         Log.i("probe", "RUNNING " + version + " since " + (first == 0 ? version : first));
         if (updater == null) {
             updater = new Updater(this, next -> Log.i("probe", next.kind + " " + next.reason));
@@ -31,6 +32,19 @@ public final class Probe extends Activity {
             if (every > 0) updater.checkEvery(every);
         }
     }
+
+    /** The version of the native library, or 0 in an app without one. */
+    private static int loaded() {
+        try {
+            System.loadLibrary("probe");
+        } catch (UnsatisfiedLinkError error) {
+            Log.i("probe", "No library: " + error.getMessage());
+            return 0;
+        }
+        return library(0);
+    }
+
+    private static native int library(int position);
 
     @Override
     protected void onNewIntent(Intent intent) {

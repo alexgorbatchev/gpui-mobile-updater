@@ -14,17 +14,22 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -36,9 +41,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.DeflaterOutputStream;
 
 final class EngineTest {
     private static final byte[] APK = new byte[1 << 20];
+    // The Rust tests of the tool that makes patches read the same files.
+    private static final Path FIXTURES = Path.of("tests/patch");
+    private static final Path OLD = FIXTURES.resolve("old.zip");
+    private static final Path NEW = FIXTURES.resolve("new.zip");
     private static final long WEEK = TimeUnit.DAYS.toMillis(7);
 
     static {
@@ -65,6 +75,7 @@ final class EngineTest {
         volatile Reason verdict;
         volatile Reason refusal;
         volatile File storage;
+        volatile File installed = OLD.toFile();
         volatile long checkedAt;
         volatile String manifest;
 
@@ -91,6 +102,11 @@ final class EngineTest {
         @Override
         public File directory() {
             return storage;
+        }
+
+        @Override
+        public File installedApk() {
+            return installed;
         }
 
         @Override
@@ -166,8 +182,9 @@ final class EngineTest {
 
         @Override
         public void install(File apk) {
-            assertEquals(APK.length, apk.length());
-            calls.add("install");
+            boolean patched = apk.length() != APK.length;
+            if (patched) assertArrayEquals(read(NEW), read(apk.toPath()));
+            calls.add(patched ? "install patched" : "install");
         }
 
         @Override
@@ -225,7 +242,6 @@ final class EngineTest {
     }
 
     private JSONObject manifest(int version) throws Exception {
-        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(APK));
         return new JSONObject()
                 .put("schema", 1)
                 .put("versionCode", version)
@@ -234,12 +250,37 @@ final class EngineTest {
                 .put(
                         "apks",
                         new JSONObject()
-                                .put(
-                                        "arm64-v8a",
-                                        new JSONObject()
-                                                .put("url", url("/app.apk"))
-                                                .put("size", APK.length)
-                                                .put("sha256", digest)));
+                                .put("arm64-v8a", describe(APK).put("url", url("/app.apk"))));
+    }
+
+    private static byte[] read(Path file) {
+        try {
+            return Files.readAllBytes(file);
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    private static JSONObject describe(byte[] file) throws Exception {
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file));
+        return new JSONObject().put("size", file.length).put("sha256", digest);
+    }
+
+    /** Adds a patch for the installed version, which gives {@link #NEW}. */
+    private JSONObject patched(String base, byte[] patch) throws Exception {
+        files.put("/app.patch", patch);
+        JSONObject manifest = manifest(12);
+        JSONObject from = new JSONObject().put("11", describe(patch).put("url", url("/app.patch")));
+        apk(manifest).put("patches", describe(read(NEW)).put("base", base).put("from", from));
+        return manifest;
+    }
+
+    private static byte[] patch(String base) {
+        return read(FIXTURES.resolve(base + ".patch"));
+    }
+
+    private static JSONObject patches(JSONObject manifest) {
+        return apk(manifest).getJSONObject("patches");
     }
 
     private static JSONObject apk(JSONObject manifest) {
@@ -265,8 +306,9 @@ final class EngineTest {
     }
 
     private void offer() throws Exception {
+        boolean first = engine.state().release == null;
         engine.check();
-        expect(Kind.CHECKING);
+        if (first) expect(Kind.CHECKING);
         State state = expect(Kind.AVAILABLE);
         assertEquals("1.12", state.release.versionName);
         assertEquals("Faster foxes", state.release.notes);
@@ -578,6 +620,214 @@ final class EngineTest {
         phone.refusal = null;
         engine.install();
         expect(Kind.INSTALLING);
+    }
+
+    @Test
+    void downloadsAPatchInsteadOfThePackage() throws Exception {
+        files.remove("/app.apk");
+        for (String base : new String[] {"contents", "apk"}) {
+            byte[] patch = patch(base);
+            publish(patched(base, patch));
+            offer();
+            assertEquals(patch.length, engine.state().release.size);
+            engine.install();
+            State state = next();
+            for (; state.kind == Kind.DOWNLOADING; state = next()) {
+                assertTrue(state.done <= patch.length);
+                assertEquals(patch.length, state.release.size);
+            }
+            assertEquals(Kind.INSTALLING, state.kind);
+            assertEquals("install patched", calls.poll(10, TimeUnit.SECONDS));
+
+            // A second try does without the patch, which is gone.
+            engine.finished(Reason.NONE);
+            expect(Kind.AVAILABLE);
+            files.remove("/app.patch");
+            engine.install();
+            expect(Kind.INSTALLING);
+            assertEquals("install patched", calls.poll(10, TimeUnit.SECONDS));
+            engine.finished(Reason.BLOCKED);
+            assertEquals(Reason.BLOCKED, expect(Kind.FAILED).reason);
+            engine.cancel();
+            expect(Kind.AVAILABLE);
+            String[] kept = directory.toFile().list();
+            assertEquals(1, kept.length, "Only the result is kept");
+            Files.delete(directory.resolve(kept[0]));
+        }
+    }
+
+    /** Expects the whole package to arrive after an attempt with the patch. */
+    private void fallsBack() throws Exception {
+        assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+        State state = next();
+        while (state.release.size != APK.length) state = next();
+        assertEquals(Kind.DOWNLOADING, state.kind);
+        assertEquals(0, state.done, "Progress starts over");
+        expect(Kind.INSTALLING);
+        assertTrue(states.isEmpty());
+        engine.cancel();
+        engine.finished(Reason.NONE);
+        expect(Kind.AVAILABLE);
+        for (File file : directory.toFile().listFiles()) assertTrue(file.delete());
+    }
+
+    @Test
+    void downloadsThePackageIfThePatchFails() throws Exception {
+        byte[] good = patch("contents");
+        byte[] cut = Arrays.copyOf(good, good.length / 2);
+        // Takes more from the base than there is, makes too much, and moves out of the base.
+        byte[] greedy = compress(1 << 20, 0, 0);
+        byte[] endless = compress(0, 1 << 20, 0);
+        byte[] lost = compress(0, 0, Long.MIN_VALUE + 9, 1, 0, 0);
+        for (byte[] patch : List.of(cut, greedy, endless, lost, "no patch".getBytes())) {
+            publish(patched("contents", patch));
+            offer();
+            engine.install();
+            fallsBack();
+        }
+        // It is for another base.
+        publish(patched("apk", good));
+        offer();
+        engine.install();
+        fallsBack();
+        // It is not there, or is not what the manifest says.
+        for (byte[] served : new byte[][] {null, new byte[good.length]}) {
+            publish(patched("contents", good));
+            if (served == null) files.remove("/app.patch");
+            else files.put("/app.patch", served);
+            offer();
+            engine.install();
+            fallsBack();
+        }
+        publish(patched("contents", good));
+        phone.installed = directory.resolve("nothing").toFile();
+        offer();
+        engine.install();
+        fallsBack();
+    }
+
+    private static byte[] compress(long... numbers) throws IOException {
+        ByteBuffer bytes =
+                ByteBuffer.allocate(8 * numbers.length + 64).order(ByteOrder.LITTLE_ENDIAN);
+        for (long number : numbers) bytes.putLong(number);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (OutputStream zlib = new DeflaterOutputStream(out)) {
+            zlib.write(bytes.array());
+        }
+        return out.toByteArray();
+    }
+
+    @Test
+    void downloadsThePackageIfAndroidRefusesThePatchedOne() throws Exception {
+        publish(patched("contents", patch("contents")));
+        offer();
+        engine.install();
+        expect(Kind.INSTALLING);
+        assertEquals("install patched", calls.poll(10, TimeUnit.SECONDS));
+        engine.confirming();
+        expect(Kind.CONFIRMING);
+        engine.finished(Reason.REJECTED);
+        assertEquals(APK.length, expect(Kind.DOWNLOADING).release.size);
+        expect(Kind.INSTALLING);
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals(1, directory.toFile().list().length, "The refused package is gone");
+
+        // The next offer names the patch again, but the package is here already.
+        engine.finished(Reason.NONE);
+        expect(Kind.AVAILABLE);
+        offer();
+        int before = requests.get();
+        engine.install();
+        assertEquals(APK.length, expect(Kind.INSTALLING).release.size);
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals(before, requests.get());
+    }
+
+    @Test
+    void downloadsThePackageIfThereIsNoRoomForPatching() throws Exception {
+        phone.storage =
+                new File(directory.toString()) {
+                    private static final long serialVersionUID = 1;
+
+                    @Override
+                    public long getUsableSpace() {
+                        return 3 * NEW.toFile().length() - 1;
+                    }
+                };
+        publish(patched("contents", patch("contents")));
+        offer();
+        engine.install();
+        assertEquals(APK.length, expect(Kind.DOWNLOADING).release.size);
+        expect(Kind.INSTALLING);
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void continuesWithWhicheverDownloadWasRunning() throws Exception {
+        publish(patched("contents", patch("contents")));
+        offer();
+        Release release = engine.state().release;
+        for (Release running : List.of(release, release.whole)) {
+            phone.download = running.sha256;
+            Files.write(directory.resolve("part-7-base"), new byte[] {1});
+            restart();
+            expect(Kind.AVAILABLE);
+            assertEquals(running.size, expect(Kind.INSTALLING).release.size);
+            assertEquals(
+                    running == release ? "install patched" : "install",
+                    calls.poll(10, TimeUnit.SECONDS));
+            assertEquals(0, phone.started.get(), "It does not start over");
+            File[] kept = directory.toFile().listFiles();
+            assertEquals(1, kept.length, "Remains of an earlier run are gone");
+            assertTrue(kept[0].delete());
+        }
+    }
+
+    @Test
+    void stopsPatchingWhenItIsNotWanted() throws Exception {
+        // Allow so many steps, until the patch is applied completely.
+        for (Patch.Base base : Patch.Base.values()) {
+            String name = base == Patch.Base.APK ? "apk" : "contents";
+            for (int steps = 0; ; steps++) {
+                int[] left = {steps};
+                File target = directory.resolve("target").toFile();
+                boolean done =
+                        Patch.apply(
+                                OLD.toFile(),
+                                base,
+                                FIXTURES.resolve(name + ".patch").toFile(),
+                                directory.resolve("scratch").toFile(),
+                                target,
+                                Files.size(NEW),
+                                () -> left[0]-- > 0);
+                assertFalse(Files.exists(directory.resolve("scratch")));
+                if (!done) continue;
+                assertTrue(steps > 5);
+                assertArrayEquals(read(NEW), read(target.toPath()));
+                break;
+            }
+        }
+    }
+
+    @Test
+    void ignoresPatchesItCannotUse() throws Exception {
+        byte[] patch = patch("contents");
+        assertEquals(patch.length, parse(patched("contents", patch)).size);
+        assertEquals(APK.length, parse(patched("zstd", patch)).size);
+        assertEquals(APK.length, parse(patched("contents", APK)).size);
+        JSONObject manifest = patched("contents", patch);
+        JSONObject from = patches(manifest).getJSONObject("from");
+        from.put("10", from.remove("11"));
+        assertEquals(APK.length, parse(manifest).size, "It is for another version");
+        for (String field : new String[] {"size", "sha256", "base", "from"}) {
+            manifest = patched("contents", patch);
+            patches(manifest).remove(field);
+            assertEquals(APK.length, parse(manifest).size, field);
+        }
+        manifest = patched("contents", patch);
+        patches(manifest).getJSONObject("from").getJSONObject("11").put("url", "nowhere");
+        assertEquals(APK.length, parse(manifest).size);
     }
 
     @Test

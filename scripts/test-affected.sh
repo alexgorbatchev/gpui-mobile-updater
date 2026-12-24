@@ -11,7 +11,10 @@ while IFS= read -r path; do
         android/*/State.java) rust=true java=true device=true ;;
         android/*) java=true device=true ;;
         tests/java/* | scripts/test-java.sh) java=true ;;
-        tests/device/* | scripts/test-device.sh | scripts/manifest.sh) device=true ;;
+        tests/device/* | scripts/test-device.sh | scripts/manifest.sh | scripts/stored.sh | scripts/apk-patch.sh) device=true ;;
+        # Both suites read these, so that they agree on what a patch means.
+        tests/patch/*) rust=true java=true ;;
+        tools/*) rust=true device=true ;;
         scripts/sdk.sh) java=true device=true ;;
         src/android.rs) echo "$path is covered by lint and by the apps that use it" ;;
         src/* | Cargo.*) rust=true ;;

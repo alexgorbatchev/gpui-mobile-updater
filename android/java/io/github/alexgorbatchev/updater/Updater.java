@@ -19,12 +19,15 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
+import android.util.AtomicFile;
 import android.util.Log;
 
 import io.github.alexgorbatchev.updater.State.Reason;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,6 +52,12 @@ public final class Updater {
         void changed(State state);
     }
 
+    /**
+     * The asset with the key for encrypted releases: 32 bytes, as they are. Only the build that is
+     * installed by hand contains it. That build keeps a copy, which later versions use.
+     */
+    public static final String KEY_ASSET = "update.key";
+
     private static final String TAG = "updater";
     private static final int POLL_MS = 250;
 
@@ -60,6 +69,7 @@ public final class Updater {
         engine = new Engine(phone, manifestUrl(app), listener::changed);
         phone.engine = engine;
         phone.abandonAll();
+        phone.keepKey();
         IntentFilter filter = new IntentFilter(phone.action);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             app.registerReceiver(phone, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -161,6 +171,48 @@ public final class Updater {
             } catch (RuntimeException error) {
                 // Android has already finished with it.
                 log("Session " + id + " is gone", error);
+            }
+        }
+
+        private AtomicFile keyFile() {
+            return new AtomicFile(
+                    new File(app.getNoBackupFilesDir(), "io.github.alexgorbatchev.updater.key"));
+        }
+
+        /** Copy the key out of the app, because the next version comes without it. */
+        void keepKey() {
+            byte[] key = new byte[Encryption.KEY_BYTES];
+            try (InputStream asset = app.getAssets().open(KEY_ASSET)) {
+                new DataInputStream(asset).readFully(key);
+                if (asset.read() >= 0) throw new IOException("The key is too long");
+            } catch (FileNotFoundException error) {
+                // Every version but the first.
+                return;
+            } catch (IOException error) {
+                log("Cannot read " + KEY_ASSET, error);
+                return;
+            }
+            // A build that was installed by hand is also the way to replace a wrong key.
+            if (Arrays.equals(key, key())) return;
+            AtomicFile file = keyFile();
+            FileOutputStream out = null;
+            try {
+                out = file.startWrite();
+                out.write(key);
+                file.finishWrite(out);
+            } catch (IOException error) {
+                file.failWrite(out);
+                log("Cannot keep the key", error);
+            }
+        }
+
+        @Override
+        public byte[] key() {
+            try {
+                byte[] key = keyFile().readFully();
+                return key.length == Encryption.KEY_BYTES ? key : null;
+            } catch (IOException error) {
+                return null;
             }
         }
 
@@ -281,7 +333,7 @@ public final class Updater {
                             .setTitle(app.getApplicationInfo().loadLabel(packages))
                             .setDescription(release.versionName)
                             .setMimeType(
-                                    release.base == null
+                                    release.base == null && !release.encrypted
                                             ? "application/vnd.android.package-archive"
                                             : "application/octet-stream");
             try {

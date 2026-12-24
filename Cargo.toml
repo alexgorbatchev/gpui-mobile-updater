@@ -1,6 +1,6 @@
 [package]
 name = "gpui-mobile-updater"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -11,7 +11,7 @@ publish = false
 
 [features]
 # The tool that scripts/ uses to publish a release. Apps never need it.
-release-tool = ["dep:bsdiff", "dep:flate2", "dep:zip"]
+release-tool = ["dep:aes-gcm", "dep:bsdiff", "dep:flate2", "dep:getrandom", "dep:zip"]
 
 [[bin]]
 name = "apk-patch"
@@ -19,8 +19,10 @@ path = "tools/apk-patch/main.rs"
 required-features = ["release-tool"]
 
 [dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"], optional = true }
 bsdiff = { version = "0.2.1", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+getrandom = { version = "0.4", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]

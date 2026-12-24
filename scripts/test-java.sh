@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 
 # Compile everything against Android, with warnings as errors.
 javac --release 11 -g -Xlint:all,-options -Werror -classpath "$platform" -d "$work/all" "$sources"/*.java
-portable=("$sources"/{Engine,Http,Patch,Release,State,UpdateException}.java)
+portable=("$sources"/{Encryption,Engine,Http,Patch,Release,State,UpdateException}.java)
 javac --release 11 -g -classpath .cache/json.jar -d "$work/main" "${portable[@]}"
 javac --release 21 -Xlint:-options -classpath "$work/main:.cache/json.jar:.cache/junit.jar" -d "$work/test" \
     $(find tests/java -name '*.java')

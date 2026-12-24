@@ -2,7 +2,7 @@
 # Write the release manifest that installed apps check.
 #
 #   scripts/manifest.sh --notes NOTES.md --base-url URL --output update.json
-#       [--previous OLD.apk]... [--stored COPY.apk]... APK...
+#       [--previous OLD.apk]... [--stored COPY.apk]... [--key KEY] APK...
 #
 # Pass the signed APKs exactly as they will be published. URL is the folder they
 # are downloaded from, such as
@@ -15,6 +15,11 @@
 #
 # If the new APK compresses its native libraries, also pass the copy that
 # scripts/stored.sh makes of it. Do not publish the copy.
+#
+# With --key, everything to download is encrypted with that file of 32 bytes.
+# The encrypted APKs and patches are written next to the manifest, and their
+# paths are printed. Attach only those to the release. This needs Rust. Apps get
+# the key from a build that scripts/with-key.sh makes.
 #
 # NOTES.md may be the Markdown release notes. Headings and inline markup are
 # removed, because apps show the notes as plain text.
@@ -29,10 +34,10 @@ fail() {
     exit 1
 }
 
-notes='' base='' output='' apks=() previous=() stored=()
+notes='' base='' output='' key='' apks=() previous=() stored=()
 while (($#)); do
     case $1 in
-        --notes | --base-url | --output | --previous | --stored)
+        --notes | --base-url | --output | --previous | --stored | --key)
             (($# > 1)) || usage
             case $1 in
                 --notes) notes=$2 ;;
@@ -40,6 +45,7 @@ while (($#)); do
                 --output) output=$2 ;;
                 --previous) previous+=("$2") ;;
                 --stored) stored+=("$2") ;;
+                --key) key=$2 ;;
             esac
             shift 2
             ;;
@@ -53,6 +59,7 @@ done
 [[ -n $notes && -n $base && -n $output && ${#apks[@]} -gt 0 ]] || usage
 [[ $base == https://* || $base == http://localhost:* ]] || fail "The base URL must use HTTPS"
 [[ -f $notes ]] || fail "No such file: $notes"
+[[ -z $key || (-f $key && $(wc -c <"$key") -eq 32) ]] || fail "$key is not a file of 32 bytes"
 
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
 tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
@@ -60,8 +67,11 @@ tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail
 
 # Sets signer, package, code, name, minimum and abis.
 identify() {
-    local badging
+    local badging names
     [[ -f $1 ]] || fail "No such file: $1"
+    names=$(unzip -Z1 "$1")
+    [[ $'\n'$names$'\n' != *$'\nassets/update.key\n'* ]] ||
+        fail "$1 contains the key for encrypted releases. Pass the APK without it"
     badging=$("$tools/aapt2" dump badging "$1")
     signer=$("$tools/apksigner" verify --print-certs "$1" | sed -n 's/.*certificate SHA-256 digest: //p' | sort)
     package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$badging")
@@ -76,6 +86,15 @@ identify() {
 describe() { # file; prints its entry for the manifest
     jq -n --arg url "$base/$(basename "$1")" --arg sum "$(sha256sum "$1" | cut -c1-64)" \
         --argjson size "$(wc -c <"$1")" '{url: $url, size: $size, sha256: $sum}'
+}
+publish() { # file; sets file to what apps download instead, and entry to its description
+    file=$1
+    if [[ -n $key ]]; then
+        file=$folder/$(basename "$1").enc
+        "$tool" encrypt "$key" "${release[1]}" "$1" "$file"
+    fi
+    entry=$(describe "$file")
+    [[ -z $key ]] || entry=$(jq '.encryption = "ANDAPK1"' <<<"$entry")
 }
 find_apk() { # ABIs; sets n to the number of the APK for them
     for n in "${!apks[@]}"; do [[ ${supports[n]} != "$1" ]] || return 0; done
@@ -98,6 +117,11 @@ for i in "${!apks[@]}"; do
 done
 
 tool=$(dirname "$0")/apk-patch.sh
+folder=$(dirname "$output")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/jobs"
+[[ -z $key ]] || "$tool" build
 for copy in ${stored[@]+"${stored[@]}"}; do
     identify "$copy"
     [[ "$package $code $name $minimum $signer" == "${release[*]}" ]] ||
@@ -118,7 +142,8 @@ make_patch() { # old APK; prints the number of the new one, the old version and 
         return
     }
     [[ ${targets[n]} != "${apks[n]}" ]] || kind=apk
-    patch=$(dirname "$output")/$(basename "${apks[n]}" .apk)-from-$code.patch
+    # Keep a patch that has to be encrypted first away from the files to publish.
+    patch=$([[ -n $key ]] && echo "$work" || echo "$folder")/$(basename "${apks[n]}" .apk)-from-$code.patch
     "$tool" diff "$kind" "$1" "${targets[n]}" "$patch"
     if (($(wc -c <"$patch") >= $(wc -c <"${apks[n]}"))); then
         rm "$patch"
@@ -131,24 +156,27 @@ make_patch() { # old APK; prints the number of the new one, the old version and 
 }
 if ((${#previous[@]})); then
     "$tool" build
-    work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
     jobs=() failed=0
     for i in "${!previous[@]}"; do
-        make_patch "${previous[i]}" >"$work/$i" &
+        make_patch "${previous[i]}" >"$work/jobs/$i" &
         jobs+=($!)
     done
     for job in "${jobs[@]}"; do wait "$job" || failed=1; done
     ((!failed)) || fail "Not every patch could be made"
     while IFS=$'\t' read -r n code patch; do
-        patches[n]=$(jq --arg code "$code" --argjson patch "$(describe "$patch")" '.[$code] = $patch' <<<"${patches[n]}")
-        echo "$patch"
-    done < <(cat "$work"/*)
+        publish "$patch"
+        patches[n]=$(jq --arg code "$code" --argjson patch "$entry" '.[$code] = $patch' <<<"${patches[n]}")
+        echo "$file"
+    done < <(cat "$work"/jobs/*)
 fi
 
 packages='{}'
 for i in "${!apks[@]}"; do
-    entry=$(describe "${apks[i]}")
+    publish "${apks[i]}"
+    if [[ -n $key ]]; then
+        entry=$(jq --argjson apk "$(describe "${apks[i]}")" '.apk = ($apk | del(.url))' <<<"$entry")
+        echo "$file"
+    fi
     if [[ ${patches[i]} != '{}' ]]; then
         kind=contents
         [[ ${targets[i]} != "${apks[i]}" ]] || kind=apk

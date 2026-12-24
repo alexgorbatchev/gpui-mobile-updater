@@ -78,6 +78,7 @@ final class EngineTest {
         volatile File installed = OLD.toFile();
         volatile long checkedAt;
         volatile String manifest;
+        volatile byte[] key;
 
         /** The checksum of the release being downloaded. Outlives the app, like the download. */
         volatile String download;
@@ -107,6 +108,11 @@ final class EngineTest {
         @Override
         public File installedApk() {
             return installed;
+        }
+
+        @Override
+        public byte[] key() {
+            return key;
         }
 
         @Override
@@ -273,6 +279,27 @@ final class EngineTest {
         JSONObject from = new JSONObject().put("11", describe(patch).put("url", url("/app.patch")));
         apk(manifest).put("patches", describe(read(NEW)).put("base", base).put("from", from));
         return manifest;
+    }
+
+    /** Encrypts the package, and the patch if there is one. */
+    private JSONObject encrypted(JSONObject manifest) throws Exception {
+        JSONObject apk = apk(manifest);
+        JSONObject content = describe(APK);
+        seal(apk, "/app.apk");
+        apk.put("apk", content);
+        if (apk.has("patches")) {
+            seal(patches(manifest).getJSONObject("from").getJSONObject("11"), "/app.patch");
+        }
+        return manifest;
+    }
+
+    private void seal(JSONObject download, String path) throws Exception {
+        byte[] file = EncryptionTest.encrypt(EncryptionTest.key(), 12, files.get(path));
+        files.put(path + ".enc", file);
+        files.remove(path);
+        download.put("url", url(path + ".enc")).put("encryption", "ANDAPK1");
+        JSONObject described = describe(file);
+        for (String field : described.keySet()) download.put(field, described.get(field));
     }
 
     private static byte[] patch(String base) {
@@ -782,6 +809,119 @@ final class EngineTest {
             assertEquals(1, kept.length, "Remains of an earlier run are gone");
             assertTrue(kept[0].delete());
         }
+    }
+
+    @Test
+    void opensAnEncryptedPackage() throws Exception {
+        phone.key = EncryptionTest.key();
+        publish(encrypted(manifest(12)));
+        offer();
+        assertTrue(engine.state().release.size > APK.length);
+        engine.install();
+        expect(Kind.INSTALLING);
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+        File[] kept = directory.toFile().listFiles();
+        assertEquals(1, kept.length, "Only the package is kept");
+        assertArrayEquals(APK, read(kept[0].toPath()));
+
+        // The package is here already, so neither the key nor the download is needed again.
+        engine.finished(Reason.NONE);
+        expect(Kind.AVAILABLE);
+        phone.key = null;
+        files.remove("/app.apk.enc");
+        engine.install();
+        expect(Kind.INSTALLING);
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void opensAnEncryptedPatch() throws Exception {
+        phone.key = EncryptionTest.key();
+        publish(encrypted(patched("contents", patch("contents"))));
+        files.remove("/app.apk.enc");
+        offer();
+        assertTrue(engine.state().release.size < APK.length);
+        engine.install();
+        expect(Kind.INSTALLING);
+        assertEquals("install patched", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals(1, directory.toFile().list().length, "Only the package is kept");
+    }
+
+    @Test
+    void downloadsTheEncryptedPackageIfItsPatchFails() throws Exception {
+        phone.key = EncryptionTest.key();
+        publish(encrypted(patched("contents", "no patch".getBytes())));
+        offer();
+        engine.install();
+        assertEquals("log", calls.poll(10, TimeUnit.SECONDS));
+        assertEquals("install", calls.poll(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void doesNotDownloadWhatItHasNoKeyFor() throws Exception {
+        publish(encrypted(patched("contents", patch("contents"))));
+        offer();
+        int before = requests.get();
+        engine.install();
+        assertEquals(Reason.INCOMPATIBLE, expect(Kind.FAILED).reason);
+        assertEquals(before, requests.get());
+        assertEquals(0, phone.started.get());
+        assertEquals(0, directory.toFile().list().length);
+        engine.cancel();
+        expect(Kind.AVAILABLE);
+    }
+
+    @Test
+    void neverInstallsWhatItCannotOpen() throws Exception {
+        phone.key = new byte[32];
+        publish(encrypted(manifest(12)));
+        offer();
+        assertEquals(Reason.INCOMPATIBLE, failure());
+        assertNull(phone.download);
+
+        phone.key = EncryptionTest.key();
+        // It is damaged on the way, is not encrypted, or holds another package.
+        byte[] good = files.get("/app.apk.enc");
+        files.put("/app.apk.enc", new byte[good.length]);
+        assertEquals(Reason.DAMAGED, failure());
+
+        JSONObject plain = encrypted(sealable());
+        files.put("/app.apk.enc", APK);
+        JSONObject described = describe(APK);
+        for (String field : described.keySet()) apk(plain).put(field, described.get(field));
+        publish(plain);
+        engine.cancel();
+        expect(Kind.AVAILABLE);
+        offer();
+        assertEquals(Reason.DAMAGED, failure());
+
+        JSONObject other = encrypted(sealable());
+        apk(other).put("apk", describe(new byte[APK.length]));
+        publish(other);
+        engine.cancel();
+        expect(Kind.AVAILABLE);
+        offer();
+        assertEquals(Reason.DAMAGED, failure());
+        assertTrue(calls.isEmpty());
+        assertEquals(0, directory.toFile().list().length);
+    }
+
+    private JSONObject sealable() throws Exception {
+        files.put("/app.apk", APK);
+        return manifest(12);
+    }
+
+    @Test
+    void readsOnlyTheEncryptionItKnows() throws Exception {
+        JSONObject manifest = encrypted(patched("contents", patch("contents")));
+        assertTrue(parse(manifest).encrypted);
+        assertNotNull(parse(manifest).base);
+        patches(manifest).getJSONObject("from").getJSONObject("11").put("encryption", "later");
+        assertNull(parse(manifest).base, "The package does without the patch");
+        apk(manifest).put("encryption", "later");
+        assertNull(parse(manifest));
+        apk(manifest).put("encryption", "ANDAPK1").remove("apk");
+        assertThrows(JSONException.class, () -> parse(manifest));
     }
 
     @Test

@@ -24,7 +24,10 @@ public final class Release {
     final String sha256;
     final URL url;
 
-    /** The package to install. The same as the download unless that is a patch. */
+    /** Whether the download has to be opened with {@link Encryption} first. */
+    final boolean encrypted;
+
+    /** The package to install. The same as the download unless that is a patch or encrypted. */
     final long apkSize;
 
     final String apkSha256;
@@ -45,6 +48,7 @@ public final class Release {
         sha256 = sha256(download);
         url = new URL(download.getString("url"));
         if (!Http.allowed(url)) throw new JSONException("Downloads must use HTTPS");
+        encrypted = encrypted(download);
         apkSize = size(apk);
         apkSha256 = sha256(apk);
         this.base = base;
@@ -55,6 +59,17 @@ public final class Release {
         long size = file.getLong("size");
         if (size <= 0 || size > MAX_BYTES) throw new JSONException("Unusable size " + size);
         return size;
+    }
+
+    private static boolean encrypted(JSONObject file) throws JSONException {
+        if (!file.has("encryption")) return false;
+        if (readable(file)) return true;
+        throw new JSONException("Unknown encryption");
+    }
+
+    /** Returns false for an encryption that a later version introduced. */
+    private static boolean readable(JSONObject file) {
+        return !file.has("encryption") || Encryption.FORMAT.equals(file.opt("encryption"));
     }
 
     private static String sha256(JSONObject file) throws JSONException {
@@ -84,8 +99,9 @@ public final class Release {
 
     private static Release choose(JSONObject release, JSONObject apk, long installed)
             throws JSONException, MalformedURLException {
-        if (apk.has("encryption")) return null;
-        Release whole = new Release(release, apk, apk, null, null);
+        if (!readable(apk)) return null;
+        JSONObject content = apk.has("encryption") ? apk.getJSONObject("apk") : apk;
+        Release whole = new Release(release, apk, content, null, null);
         try {
             JSONObject patches = apk.optJSONObject("patches");
             if (patches == null) return whole;

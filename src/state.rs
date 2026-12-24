@@ -56,7 +56,7 @@ pub enum Reason {
     Rejected,
     /// Device policy or a security scanner refused it.
     Blocked,
-    /// The device cannot run it.
+    /// The device cannot run it, or the app lacks the key to open it.
     Incompatible,
     /// Android refused without giving one of the causes above.
     System,

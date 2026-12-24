@@ -33,6 +33,7 @@ public final class State {
         REJECTED,
         /** Device policy or a security scanner refused it. */
         BLOCKED,
+        /** The device cannot run it, or the app lacks the key to open it. */
         INCOMPATIBLE,
         /** Android refused without a cause listed above. */
         SYSTEM

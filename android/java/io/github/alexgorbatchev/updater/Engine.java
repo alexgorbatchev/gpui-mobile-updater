@@ -35,6 +35,11 @@ final class Engine {
         /** The APK of the running app. */
         File installedApk();
 
+        /**
+         * The key that opens encrypted downloads, or null if this app never received a usable one.
+         */
+        byte[] key();
+
         /** Wall-clock milliseconds, comparable after a restart. */
         long now();
 
@@ -265,26 +270,9 @@ final class Engine {
 
     private void run(int id, Release release) {
         File apk = apk(release);
-        File part = new File(device.directory(), "part-" + id);
-        File result = new File(device.directory(), "part-" + id + "-result");
         try {
-            if (!Http.matches(apk, release.apkSize, release.apkSha256)) {
-                synchronized (this) {
-                    if (id != attempt) return;
-                    device.fetch(release);
-                }
-                if (!device.receive(release, part, done -> progress(id, done))) {
-                    stopped(id);
-                    return;
-                }
-                if (!Http.matches(part, release.size, release.sha256)) {
-                    throw new UpdateException(Reason.DAMAGED, "Download does not match", null);
-                }
-                if (release.base != null && !patch(id, release, part, result)) return;
-                if (!(release.base == null ? part : result).renameTo(apk)) {
-                    throw new UpdateException(Reason.STORAGE, "Cannot keep the download", null);
-                }
-            }
+            if (!Http.matches(apk, release.apkSize, release.apkSha256) && !obtain(id, release, apk))
+                return;
             synchronized (this) {
                 if (id != attempt) return;
                 device.discard();
@@ -299,9 +287,68 @@ final class Engine {
                 device.discard();
                 fail(release, error.reason);
             }
+        }
+    }
+
+    /**
+     * Download the APK, or make it from what was downloaded. Leaves nothing else behind. Returns
+     * false if the update was abandoned meanwhile.
+     */
+    private boolean obtain(int id, Release release, File apk) throws UpdateException {
+        byte[] key = release.encrypted ? device.key() : null;
+        if (release.encrypted && key == null) {
+            throw new UpdateException(Reason.INCOMPATIBLE, "No key for the update", null);
+        }
+        File part = new File(device.directory(), "part-" + id);
+        File opened = new File(device.directory(), "part-" + id + "-opened");
+        File result = new File(device.directory(), "part-" + id + "-result");
+        try {
+            synchronized (this) {
+                if (id != attempt) return false;
+                device.fetch(release);
+            }
+            if (!device.receive(release, part, done -> progress(id, done))) {
+                stopped(id);
+                return false;
+            }
+            if (!Http.matches(part, release.size, release.sha256)) {
+                throw new UpdateException(Reason.DAMAGED, "Download does not match", null);
+            }
+            File made = part;
+            if (release.encrypted) {
+                if (!open(id, release, key, part, opened)) return false;
+                part.delete();
+                made = opened;
+            }
+            if (release.base != null) {
+                if (!patch(id, release, made, result)) return false;
+                made = result;
+            }
+            if (made != part && !Http.matches(made, release.apkSize, release.apkSha256)) {
+                throw new UpdateException(
+                        Reason.DAMAGED, "The download made another package", null);
+            }
+            if (!made.renameTo(apk)) {
+                throw new UpdateException(Reason.STORAGE, "Cannot keep the download", null);
+            }
+            return true;
         } finally {
             part.delete();
+            opened.delete();
             result.delete();
+        }
+    }
+
+    /** Returns false if the update was abandoned meanwhile. */
+    private boolean open(int id, Release release, byte[] key, File file, File target)
+            throws UpdateException {
+        try {
+            return Encryption.open(
+                    file, key, release.versionCode, target, () -> progress(id, release.size));
+        } catch (Encryption.WrongKey error) {
+            throw new UpdateException(Reason.INCOMPATIBLE, "Wrong key for the update", error);
+        } catch (IOException error) {
+            throw new UpdateException(Reason.DAMAGED, "Cannot open the download", error);
         }
     }
 
@@ -309,21 +356,17 @@ final class Engine {
     private boolean patch(int id, Release release, File patch, File result) throws UpdateException {
         File scratch = new File(device.directory(), "part-" + id + "-base");
         try {
-            if (!Patch.apply(
+            return Patch.apply(
                     device.installedApk(),
                     release.base,
                     patch,
                     scratch,
                     result,
                     release.apkSize,
-                    () -> progress(id, release.size))) return false;
+                    () -> progress(id, release.size));
         } catch (IOException | RuntimeException error) {
             throw new UpdateException(Reason.DAMAGED, "Cannot apply the patch", error);
         }
-        if (!Http.matches(result, release.apkSize, release.apkSha256)) {
-            throw new UpdateException(Reason.DAMAGED, "The patch made another package", null);
-        }
-        return true;
     }
 
     /** Report the failure, or start over with the whole APK if this was a patch. */

@@ -1,4 +1,5 @@
-//! Makes the patches that installed apps download instead of a whole APK.
+//! Makes the patches that installed apps download instead of a whole APK, and
+//! encrypts what they download.
 //! `scripts/manifest.sh` and `scripts/stored.sh` run it.
 //!
 //! A patch is a bsdiff stream compressed with zlib. It turns a *base*, which the
@@ -8,13 +9,15 @@ use std::{error::Error, fs, io::Read, process::ExitCode};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 mod axml;
+mod encryption;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage:
   apk-patch store APK COPY               copy an APK without compression, unsigned
   apk-patch same APK COPY                fail unless both hold the same release
-  apk-patch diff BASE OLD NEW PATCH      make a patch; BASE is contents or apk";
+  apk-patch diff BASE OLD NEW PATCH      make a patch; BASE is contents or apk
+  apk-patch encrypt KEY VERSION FILE OUT encrypt an APK or a patch for a version code";
 
 /// What a patch applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +123,11 @@ fn run(arguments: &[&str]) -> Result<()> {
                 _ => return Err(USAGE.into()),
             };
             fs::write(patch, diff(&base(&fs::read(old)?, kind)?, &fs::read(new)?)?)?;
+        }
+        ["encrypt", key, version, file, out] => {
+            let key = fs::read(key)?;
+            let sealed = encryption::encrypt(&key, version.parse()?, &fs::read(file)?)?;
+            fs::write(out, sealed)?;
         }
         _ => return Err(USAGE.into()),
     }

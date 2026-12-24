@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Drive real updates of a small test app on an emulator or a test phone. Covers
 # the Java that depends on Android: verification, permission, confirmation and
-# installation, of whole packages and of patches. Set PORT if 8099 is taken.
+# installation, of whole packages and of patches, encrypted or not. Set PORT if 8099 is taken.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/sdk.sh
@@ -84,6 +84,9 @@ build_native squeezed-again 7 -6 quiet &
 # These do not, which is the default of the Android Gradle plugin.
 build_native mapped 8 -0 packed &
 build_native mapped-again 9 -0 packed &
+build unlocked 10 quiet ours &
+build locked 11 quiet ours &
+build locked-again 12 quiet ours &
 wait
 echo '- Better' >"$work/notes"
 describe() { # apk name, more options; writes its manifest next to the published files
@@ -107,8 +110,28 @@ describe_patched() { # apk name, previous apk name, --stored if the patch gives 
     describe "$1" "${options[@]}"
     mv "$work/made/$1/"*.patch "$work/www/"
 }
+openssl rand 32 >"$work/key"
+openssl rand 32 >"$work/other-key"
+describe_encrypted() { # apk name, more options
+    local name=$1
+    describe "$@" --key "$work/key"
+    [[ -z $(find "$work/made/$name" -name '*.patch' -o -name '*.apk') ]] ||
+        { echo "Something is left to publish without encryption" >&2; return 1; }
+    mv "$work/made/$name/"*.enc "$work/www/"
+}
 scripts/apk-patch.sh build
+for key in key other-key; do
+    scripts/with-key.sh "$work/$key" "$work/www/unlocked.apk" "$work/with-$key.apk" \
+        --ks "$work/ours" --ks-pass pass:android
+done
+if scripts/manifest.sh --notes "$work/notes" --base-url "http://localhost:$port" \
+    --output "$work/leak.json" "$work/with-key.apk" 2>/dev/null; then
+    echo "An APK with the key could be published" >&2
+    exit 1
+fi
 pids=()
+describe_encrypted locked & pids+=($!)
+describe_encrypted locked-again --previous "$work/www/locked.apk" & pids+=($!)
 describe_patched last next & pids+=($!)
 describe_patched squeezed huge --stored & pids+=($!)
 describe_patched squeezed-again squeezed --stored & pids+=($!)
@@ -416,4 +439,43 @@ arrive 9
 fetched mapped-again-from-8.patch 1
 fetched mapped-again.apk 0
 runs 9 "$work/www/mapped-again.apk"
+
+refuse() { # expects the offered update to end without installing
+    look
+    see AVAILABLE
+    order install
+    see 'FAILED INCOMPATIBLE'
+}
+step "An encrypted package without a key"
+publish locked
+refuse
+fetched locked.apk.enc 0
+installed 9
+
+step "An encrypted package with the wrong key"
+"${device[@]}" install -r "$work/with-other-key.apk" >/dev/null
+refuse
+fetched locked.apk.enc 1
+installed 10
+
+step "An encrypted package with the key from a build installed by hand"
+"${device[@]}" install -r "$work/with-key.apk" >/dev/null
+look
+see AVAILABLE
+order install
+arrive 11
+fetched locked.apk.enc 2
+open
+see 'RUNNING 11 since 1'
+
+step "An encrypted patch, with the key that an earlier version kept"
+publish locked-again
+look
+see AVAILABLE
+order install
+arrive 12
+fetched locked-again-from-11.patch.enc 1
+fetched locked-again.apk.enc 0
+open
+see 'RUNNING 12 since 1'
 echo "All device checks passed"

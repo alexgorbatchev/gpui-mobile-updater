@@ -5,6 +5,7 @@
 - **Checks only when asked**: Does nothing by default. Your app checks on demand, on a schedule such as once a week, or both.
 - **Finds updates**: Reads a small manifest attached to the latest GitHub release. No server, account or API token is needed.
 - **Downloads only what changed**: Fetches a small patch instead of the whole APK when the release has one for the installed version. Any problem with it leads to the whole APK. Patches are optional.
+- **Works from a public place**: Can encrypt what you publish, for an app that contains private data and has no server to protect it. Optional.
 - **Verifies before installing**: Checks the size, SHA-256, package name, version and signer, and refuses anything that is not a newer version of the same app.
 - **Handles Android's side**: Walks through the permission to install apps, the confirmation and cancellation, and keeps downloading while the app is away.
 - **Leaves the interface to you**: Reports what is happening as a single state. Your app decides what to draw and when.
@@ -33,17 +34,19 @@
 - A patch is used if the manifest lists one for the installed version and the device has free space for three times the APK that the patch makes. It takes the place of the APK in every state, so `update.size` is the size of the patch.
 - The APK that a patch makes passes the same checks as a downloaded one, against its own size and SHA-256 from the manifest.
 - If a patch cannot be downloaded or applied, or Android refuses its result, the download of the whole APK starts by itself. The state goes back to `Downloading` with `done` at 0 and `update.size` at the size of the APK. An update that device policy or a security scanner blocks is not tried again this way.
+- An encrypted download is checked as it arrived, opened in the app's cache folder, and checked again as an APK. `DownloadManager` never holds the unencrypted file.
+- An app that lacks the key for an encrypted release, or has another one, still offers the release. `install` then ends in `Failed` with `Reason::Incompatible`. Without a key it downloads nothing.
 - Checks run only while the app does. Nothing schedules them in the background.
 - Android itself also refuses an APK with a different signer or a lower version. The updater checks first so that it can report a clear reason.
 - Google's developer verification does not cover direct installs yet. Once it does, updates to an unregistered app will fail unless they are installed over ADB or the user has turned on Android's one-time "advanced flow" on the device. See the [developer verification FAQ](https://developer.android.com/developer-verification/guides/faq).
-- A manifest entry this version cannot read, such as an encrypted package or a later schema, counts as no update.
+- A manifest entry this version cannot read, such as an unknown encryption or a later schema, counts as no update.
 
 # Prerequisites
 
 - Android 8.0 (API 26) or later.
 - Every release signed with the same key, and with a higher `versionCode` than the one before.
-- [Android SDK build tools](https://developer.android.com/tools/releases/build-tools), [`jq`](https://jqlang.org) and Bash to write the manifest.
-- To make patches, also [Rust](https://rustup.rs) and build tools 35 or later. Apps in plain Java need Rust only on the computer that publishes.
+- [Android SDK build tools](https://developer.android.com/tools/releases/build-tools), [`jq`](https://jqlang.org), `unzip` and Bash to write the manifest.
+- To make patches or encrypt, also [Rust](https://rustup.rs) and build tools 35 or later. Apps in plain Java need Rust only on the computer that publishes.
 
 # Installation
 
@@ -152,6 +155,44 @@ Pass it as `--stored copy.apk` in addition to `dist/app.apk`. Do not publish it.
 - Making a patch takes memory of about 20 times the unpacked size of the APK: 1.6 GB and half a minute for an app of 80 MB.
 - Patches from more versions help people who update rarely. Everyone else downloads the whole APK.
 
+# Encryption
+
+Anyone can unpack an APK from a public release. If yours contains private data, such as the address of your server, encrypt what you publish. The app then needs the key once, from a build that you install by hand. This suits an app for yourself or a few people, because everyone with that build can read every release.
+
+1. Make a key for each app, and keep it out of your repository. Without it, installed apps cannot open another release.
+
+   ```sh
+   openssl rand 32 >update.key
+   ```
+
+2. Add the key to a copy of your signed APK. The options are those of `apksigner sign`, to sign the copy with the same key as the APK. This needs `zip` and build tools 35 or later.
+
+   ```sh
+   scripts/with-key.sh update.key app.apk app-with-key.apk --ks release.p12 --ks-pass env:PASSWORD
+   ```
+
+3. Install the copy on each phone, over the app if it is there already, and open it once. Never publish it.
+
+   ```sh
+   adb install -r app-with-key.apk
+   ```
+
+4. Pass the key whenever you write the manifest, with the APKs that do not contain it. `--previous` and `--stored` work as before.
+
+   ```sh
+   scripts/manifest.sh --notes notes.md \
+       --base-url https://github.com/OWNER/REPO/releases/download/v1.4.0 \
+       --output dist/update.json --key update.key app.apk
+   ```
+
+It writes the encrypted APKs and patches next to `update.json` and prints their paths. Attach only those to the release. The version, the notes and the file names stay readable.
+
+- The build that contains the key has it as the asset `update.key`. When the app creates its updater, it copies the key to its `noBackupFilesDir`, where later versions find it. `manifest.sh` refuses an APK with that asset.
+- To replace a key, install a build that contains the new one. Clearing the app's data deletes the key, so install such a build again after that.
+- The first update after a build with the key downloads the whole APK, because that build is not one you published.
+- An APK or a patch can be up to 128 MiB before encryption.
+- An app with a version of this updater before 0.4.0 does not see encrypted releases.
+
 # API
 
 | Export | Description |
@@ -187,13 +228,20 @@ Pass it as `--stored copy.apk` in addition to `dist/app.apk`. Do not publish it.
 | `versionName` | string | Shown to people |
 | `minSdk` | number | Lowest Android API level the release runs on |
 | `notes` | string | Plain-text release notes |
-| `apks` | object | One entry per ABI, or `universal`, each with an HTTPS `url`, `size` in bytes and `sha256`, and optionally `patches` |
+| `apks` | object | One entry per ABI, or `universal`, each with an HTTPS `url`, `size` in bytes and `sha256` of the download, and optionally `encryption` and `patches` |
+
+| Field of an encrypted APK | Type | Description |
+| :--- | :--- | :--- |
+| `encryption` | string | `ANDAPK1`. The APK is ignored with any other value. |
+| `apk` | object | The `size` in bytes and `sha256` of the APK inside |
 
 | Field of `patches` | Type | Description |
 | :--- | :--- | :--- |
 | `base` | string | What the patches apply to: `contents` for the unpacked files of the installed APK, or `apk` for the APK with its compressed files unpacked after it. Patches with any other value are ignored. |
 | `size`, `sha256` | number, string | The APK that every patch produces |
-| `from` | object | One entry per `versionCode` a patch applies to, each with an HTTPS `url`, `size` in bytes and `sha256` |
+| `from` | object | One entry per `versionCode` a patch applies to, each with an HTTPS `url`, `size` in bytes and `sha256` of the download. An encrypted patch also has `encryption`, and is ignored if that is not `ANDAPK1`. |
+
+`ANDAPK1` is a header followed by records. The header is 24 bytes: `ANDAPK1` and a line feed, 8 random bytes, then the `versionCode` of the release and the size of the content as big-endian 32-bit integers. The content follows in records of 1 MiB, the last one shorter, each encrypted with AES-256-GCM and followed by its 16-byte tag. The nonce of a record is the 8 random bytes and its number from 0 as a big-endian 32-bit integer. The header is the additional data of every record.
 
 # License
 

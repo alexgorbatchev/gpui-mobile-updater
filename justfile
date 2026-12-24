@@ -17,13 +17,17 @@ test-rust *filter:
 test-java *options:
     scripts/test-java.sh "$@"
 
+# Check how release notes become the text of a manifest
+test-notes:
+    scripts/test-notes.sh
+
 # Install, update and remove a small test app on an emulator or test phone
 test-device serial:
     scripts/test-device.sh {{ quote(serial) }}
 
 # Run every test that needs no device
 [parallel]
-test: test-rust test-java
+test: test-rust test-java test-notes
 
 # Run only tests whose inputs differ from a base revision
 test-affected base="":

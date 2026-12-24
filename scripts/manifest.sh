@@ -21,8 +21,8 @@
 # paths are printed. Attach only those to the release. This needs Rust. Apps get
 # the key from a build that scripts/with-key.sh makes.
 #
-# NOTES.md may be the Markdown release notes. Headings and inline markup are
-# removed, because apps show the notes as plain text.
+# NOTES.md may be the Markdown release notes. scripts/notes.sh turns them into the
+# plain text that apps show, and refuses notes that say nothing.
 set -euo pipefail
 
 usage() {
@@ -58,7 +58,7 @@ while (($#)); do
 done
 [[ -n $notes && -n $base && -n $output && ${#apks[@]} -gt 0 ]] || usage
 [[ $base == https://* || $base == http://localhost:* ]] || fail "The base URL must use HTTPS"
-[[ -f $notes ]] || fail "No such file: $notes"
+text=$("$(dirname "$0")/notes.sh" "$notes")
 [[ -z $key || (-f $key && $(wc -c <"$key") -eq 32) ]] || fail "$key is not a file of 32 bytes"
 
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
@@ -188,7 +188,5 @@ for i in "${!apks[@]}"; do
     done
 done
 
-text=$(sed -E -e '/^#+ /d' -e 's/\*\*|`//g' -e 's/\[([^]]*)\]\([^)]*\)/\1/g' -e 's/^[*-] /• /' "$notes" |
-    sed -e '/./,$!d')
 jq -n --argjson code "${release[1]}" --arg name "${release[2]}" --argjson min "${release[3]}" --arg notes "$text" --argjson apks "$packages" \
     '{schema: 1, versionCode: $code, versionName: $name, minSdk: $min, notes: $notes, apks: $apks}' >"$output"

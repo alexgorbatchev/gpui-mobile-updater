@@ -4,6 +4,7 @@
 
 - **Checks only when asked**: Does nothing by default. Your app checks on demand, on a schedule such as once a week, or both.
 - **Finds updates**: Reads a small manifest attached to the latest GitHub release. No server, account or API token is needed.
+- **Says what changed**: Every release carries notes, already split into paragraphs and list items for your interface to draw.
 - **Downloads only what changed**: Fetches a small patch instead of the whole APK when the release has one for the installed version. Any problem with it leads to the whole APK. Patches are optional.
 - **Works from a public place**: Can encrypt what you publish, for an app that contains private data and has no server to protect it. Optional.
 - **Verifies before installing**: Checks the size, SHA-256, package name, version and signer, and refuses anything that is not a newer version of the same app.
@@ -120,6 +121,33 @@ scripts/manifest.sh --notes notes.md \
     --output update.json app-arm64-v8a.apk app-x86_64.apk
 ```
 
+# Release notes
+
+Every release has to say what changed, and your app has to show it with the offer.
+
+`manifest.sh` turns the Markdown file into plain text. It fails if nothing is left besides headings.
+
+- Each paragraph or list item becomes a note. Wrapped lines are joined, and nested items join the same list.
+- Headings, images, links, bold and code marks are removed. The text of links stays.
+- `scripts/notes.sh notes.md` prints the result, to read it before you publish.
+
+In Rust, `update.notes` is an `Option<Notes>`. In Java, `release.notes` is a `List<Note>`.
+
+```rust
+if let Some(notes) = &update.notes {
+    for note in notes {
+        match note {
+            Note::Paragraph(text) => paragraph(text),
+            Note::Item(text) => bullet(text),
+        }
+    }
+}
+```
+
+- In the state `Available`, show every note, in order. There is no limit on their number or length, so let them wrap and scroll. If your interface cannot scroll, end what does not fit with an ellipsis.
+- Draw a bullet for each item. The text does not contain it.
+- Notes are missing only from releases published before they were required: `None` in Rust, an empty list in Java. Offer such a release as well, and leave the notes out.
+
 # Patches
 
 To let installed apps download only the difference, pass the APKs of earlier releases as you published them. Repeat `--previous` for each version, and for each ABI if you publish several APKs:
@@ -204,12 +232,13 @@ It writes the encrypted APKs and patches next to `update.json` and prints their 
 | `Updater::cancel()` | Goes back to `Available`. Has no effect while Android is installing. |
 | `State` | What to show. Available on every platform. |
 | `Update` | The version, notes and download size of a release. The size changes if a patch fails. |
+| `Notes`, `Note` | What changed, as paragraphs and list items. See [Release notes](#release-notes). `Notes::parse` makes examples for tests. |
 | `Reason` | Why an update failed. |
 
 | State | Suggested interface |
 | :--- | :--- |
 | `Idle` | Nothing |
-| `Available` | An update button, then the notes |
+| `Available` | An update button, and all of the notes, which are required |
 | `Permission` | Why Android needs permission, and a button that calls `install` |
 | `Downloading` | Progress from `done` and `update.size`, and a button that calls `cancel` |
 | `Installing` | A reminder to open the app again |
@@ -227,7 +256,7 @@ It writes the encrypted APKs and patches next to `update.json` and prints their 
 | `versionCode` | number | Offered only if higher than the installed one |
 | `versionName` | string | Shown to people |
 | `minSdk` | number | Lowest Android API level the release runs on |
-| `notes` | string | Plain-text release notes |
+| `notes` | string | What changed, as plain text. Each line is a paragraph, or a list item if it starts with `•`. Blank lines mean nothing. Required, but a release without it is still offered. |
 | `apks` | object | One entry per ABI, or `universal`, each with an HTTPS `url`, `size` in bytes and `sha256` of the download, and optionally `encryption` and `patches` |
 
 | Field of an encrypted APK | Type | Description |

@@ -338,7 +338,7 @@ final class EngineTest {
         if (first) expect(Kind.CHECKING);
         State state = expect(Kind.AVAILABLE);
         assertEquals("1.12", state.release.versionName);
-        assertEquals("Faster foxes", state.release.notes);
+        assertEquals("Faster foxes", Note.join(state.release.notes));
     }
 
     private Reason failure() throws Exception {

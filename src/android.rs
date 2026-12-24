@@ -1,5 +1,5 @@
 //! Starts the Java half and forwards what it reports.
-use crate::{State, Update};
+use crate::{Notes, State, Update};
 use jni::{
     Env, JavaVM, jni_sig, jni_str, native_method,
     objects::{JClass, JObject, JString},
@@ -55,7 +55,7 @@ fn changed<'local>(
 ) -> jni::errors::Result<()> {
     let update = Update {
         version: version.try_to_string(env)?,
-        notes: notes.try_to_string(env)?,
+        notes: Notes::parse(&notes.try_to_string(env)?),
         size: size.try_into().unwrap_or_default(),
     };
     if let Some(listener) = LISTENER.get() {

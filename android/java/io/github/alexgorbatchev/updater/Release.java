@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.util.List;
 
 /** One published version, reduced to the package this device can run. */
 public final class Release {
@@ -13,7 +14,12 @@ public final class Release {
 
     public final long versionCode;
     public final String versionName;
-    public final String notes;
+
+    /**
+     * What changed, in order. Show all of it with the offer. Never null, and empty only for a
+     * release published before notes were required, which still has to be offered.
+     */
+    public final List<Note> notes;
 
     /**
      * Bytes to download. That is a patch if the release has one for the installed version, and
@@ -43,7 +49,7 @@ public final class Release {
             throws JSONException, MalformedURLException {
         versionCode = release.getLong("versionCode");
         versionName = release.getString("versionName");
-        notes = release.optString("notes");
+        notes = Note.parse(release.opt("notes"));
         size = size(download);
         sha256 = sha256(download);
         url = new URL(download.getString("url"));

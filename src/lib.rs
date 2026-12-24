@@ -4,7 +4,9 @@
 //! that makes it from the installed app, verifies it and hands it to Android. This crate starts it and reports its [`State`],
 //! which the app draws however it likes. `State` exists on every platform, so
 //! the interface can be built and tested on a desktop.
+mod notes;
 mod state;
+pub use notes::{Note, Notes};
 pub use state::{Reason, State, Update};
 
 #[cfg(target_os = "android")]

@@ -1,10 +1,13 @@
+use crate::Notes;
+
 /// A release that can replace the running app.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Update {
     /// The name shown to people, such as `1.4.0`.
     pub version: String,
-    /// What changed, as plain text.
-    pub notes: String,
+    /// What changed. Show all of it with [`State::Available`]. `None` only for a
+    /// release published before notes were required. Offer that one as well.
+    pub notes: Option<Notes>,
     /// Size of the download in bytes. That is less than the app if there is a
     /// patch for the installed version. If the patch fails, the release is
     /// reported again with the size of the whole package.
@@ -134,7 +137,7 @@ mod tests {
     fn every_java_state_and_reason_has_its_rust_counterpart() {
         let update = Update {
             version: "1.4.0".into(),
-            notes: "Faster".into(),
+            notes: Notes::parse("Faster"),
             size: 9,
         };
         let kinds = constants("Kind");

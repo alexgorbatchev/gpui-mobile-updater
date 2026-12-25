@@ -456,13 +456,12 @@ final class EngineTest {
     @Test
     void checksNothingUnlessAsked() throws Exception {
         phone.now = 10 * WEEK;
-        quiet(
-                () -> {
-                    engine.restore();
-                    engine.resumed();
-                    engine.checkEvery(0);
-                    engine.resumed();
-                });
+        quiet(() -> {
+            engine.restore();
+            engine.resumed();
+            engine.checkEvery(0);
+            engine.resumed();
+        });
         assertThrows(IllegalArgumentException.class, () -> engine.checkEvery(-1));
         assertTrue(states.isEmpty());
     }

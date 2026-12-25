@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -34,7 +34,7 @@ jobs:
           components: rustfmt, clippy, llvm-tools-preview
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: .cache
           key: java-tools-${{ hashFiles('scripts/sdk.sh') }}

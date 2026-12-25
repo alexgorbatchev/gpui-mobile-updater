@@ -13,17 +13,24 @@ sources=android/java/io/github/alexgorbatchev/updater
 
 jar() {
     local file=.cache/$1.jar path=$2 sum=$3
-    if [[ ! -f $file ]]; then
-        mkdir -p .cache
-        curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$path" -o "$file.$$"
-        mv "$file.$$" "$file"
+    if [[ -f $file ]] && echo "$sum  $file" | sha256sum -c --status -; then
+        return 0
     fi
-    echo "$sum  $file" | sha256sum -c --quiet -
+
+    mkdir -p .cache
+    local download
+    download=$(mktemp "$file.XXXXXX")
+    if ! curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$path" -o "$download" ||
+        ! echo "$sum  $download" | sha256sum -c --quiet -; then
+        rm -f "$download"
+        return 1
+    fi
+    mv "$download" "$file"
 }
 fetch() {
-    jar json org/json/json/20250517/json-20250517.jar 3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796
-    jar junit org/junit/platform/junit-platform-console-standalone/1.13.4/junit-platform-console-standalone-1.13.4.jar 3fdfc37e29744a9a67dd5365e81467e26fbde0b7aa204e6f8bbe79eeaa7ae892
-    jar jacoco-agent org/jacoco/org.jacoco.agent/0.8.13/org.jacoco.agent-0.8.13-runtime.jar 47e700ccb0fdb9e27c5241353f8161938f4e53c3561dd35e063c5fe88dc3349b
-    jar jacoco-cli org/jacoco/org.jacoco.cli/0.8.13/org.jacoco.cli-0.8.13-nodeps.jar 8f748683833d4dc4d72cea5d6b43f49344687b831e0582c97bcb9b984e3de0a3
-    jar format com/google/googlejavaformat/google-java-format/1.25.2/google-java-format-1.25.2-all-deps.jar 25157797a0a972c2290b5bc71530c4f7ad646458025e3484412a6e5a9b8c9aa6
+    jar json org/json/json/20261213/json-20261213.jar a7c05b8479650a14f0cd84efc117682b942d911306960c078f4c4d2cfec31a5c
+    jar junit org/junit/platform/junit-platform-console-standalone/6.1.3/junit-platform-console-standalone-6.1.3.jar e62b96ac475dbcde8599ea905d088f65d90778f86e259b856a49fa5c4ea256ec
+    jar jacoco-agent org/jacoco/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar 37ae2f374ad77e85c59c6e5b46565226c3ac3cb460ac19de0bcb844ac2f43e33
+    jar jacoco-cli org/jacoco/org.jacoco.cli/0.8.16/org.jacoco.cli-0.8.16-nodeps.jar 1f2a806225623fbd9f53d1ee0e42a6975323de0adebe01c12fc464ed147d756a
+    jar format com/google/googlejavaformat/google-java-format/2.0.0/google-java-format-2.0.0-all-deps.jar c78feb48c549fa7114b7ea11db3b456808f7b371ffe84e6643a44dd2f9588639
 }
